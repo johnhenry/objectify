@@ -2,8 +2,23 @@
 
 ## Prerequisites
 
-- [Rust](https://rustup.rs) 1.70 or later
-- [Deno](https://deno.land) (optional — needed only to run class method tests)
+For the CLI (`src/main.rs`):
+
+- [Rust](https://rustup.rs) 1.70 or later, with `cargo`. CI builds and tests with the current stable toolchain.
+- A C compiler (`cc`, so `gcc` or `clang`). `rusqlite` is built with its `bundled` feature, which compiles SQLite from source during `cargo build`. Without one the build fails in the `libsqlite3-sys` build script.
+
+For the TypeScript adapter (`packages/objectify`) and the npm launcher (`npm/objectify-cli`):
+
+- Node.js 26 or later, and npm. `npm ci` at the repository root installs every workspace, including `better-sqlite3`, a native addon that installs from its N-API prebuilds.
+
+Optional, at run time only:
+
+- [Deno](https://deno.land), to call methods on TypeScript classes (`objectify use <id> <method>`).
+- Python 3 (`python3`, else `python`, on `PATH`), to call methods on Python classes.
+
+No test starts Deno or Python, so `cargo test` and `npm test` do not need them.
+
+On NixOS the nixpkgs attributes are `cargo rustc gcc`, plus `deno` and `python3` for class methods.
 
 ## Building
 
@@ -14,7 +29,7 @@ cargo build          # debug
 cargo build --release  # optimized, stripped binary
 ```
 
-The binary lands at `target/release/objectify` (or `target/debug/objectify` for debug builds). SQLite is compiled and linked statically — no system dependencies required.
+The binary lands at `target/release/objectify` (or `target/debug/objectify` for debug builds). SQLite is compiled and linked statically, so no system libraries are required, only the C compiler above.
 
 ## Project structure
 
@@ -31,10 +46,10 @@ The codebase is intentionally kept in a single file. Resist splitting it unless 
 ## Running tests
 
 ```sh
-cargo test
+cargo test                      # the CLI
+npm ci && npm test              # the TypeScript adapter: builds it, then runs node --test
+node --test npm/objectify-cli/test/   # the npm launcher's platform resolution
 ```
-
-For integration tests that exercise class method execution, Deno must be on PATH.
 
 ## Key design constraints to preserve
 
