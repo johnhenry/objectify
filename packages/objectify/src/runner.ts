@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { writeFileSync, unlinkSync, readFileSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { ClassResult } from './types.js';
 
@@ -114,6 +114,7 @@ sys.modules['objectify'] = _objectify_mod
 _spec = importlib.util.spec_from_file_location("_uc", "${classPath}")
 _module = importlib.util.module_from_spec(_spec)
 _module.__package__ = ""
+sys.modules[_spec.name] = _module
 _spec.loader.exec_module(_module)
 UserClass = getattr(_module, "${className}", None)
 if UserClass is None:
@@ -215,43 +216,216 @@ function findPython(): string {
   throw new Error('class execution requires Python 3');
 }
 
-function buildDenoFlags(classesDir: string, className: string): string[] {
-  const denoCache = join(
-    process.env.HOME || '/tmp',
-    'Library/Caches/deno',
-  );
+// Flag, permission and schema logic below mirrors src/main.rs; keep them in step.
 
-  const flags = [
-    `--allow-read=${classesDir},${denoCache}`,
-    '--allow-env=OBJECTIFY_INPUT,OBJECTIFY_STATE,OBJECTIFY_METHOD',
-  ];
+const BASE_ENV = 'OBJECTIFY_INPUT,OBJECTIFY_STATE,OBJECTIFY_METHOD';
 
-  // Check for sidecar permissions file
+/** The module a TypeScript class gets from `import { DoBase } from 'objectify'`. */
+const DOBASE_TS = `export class DoBase<T = unknown> {
+  get(): Promise<T> { return Promise.resolve({} as T); }
+  set(_state: T): Promise<void> { return Promise.resolve(); }
+}
+`;
+
+function importMapFlag(): string {
+  const dataUrl = (mime: string, body: string) =>
+    `data:${mime},${encodeURIComponent(body)}`;
+  const map = { imports: { objectify: dataUrl('application/typescript', DOBASE_TS) } };
+  return `--import-map=${dataUrl('application/json', JSON.stringify(map))}`;
+}
+
+/** The platform cache directory, plus `deno`. */
+function denoCacheDir(): string {
+  const home = homedir();
+  if (process.platform === 'darwin') return join(home, 'Library', 'Caches', 'deno');
+  if (process.platform === 'win32') {
+    return join(process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'deno');
+  }
+  const xdg = process.env.XDG_CACHE_HOME;
+  return join(xdg && isAbsolute(xdg) ? xdg : join(home, '.cache'), 'deno');
+}
+
+export function buildDenoFlags(classesDir: string, className: string): string[] {
+  const readBase = `${classesDir},${denoCacheDir()}`;
+  let read = `--allow-read=${readBase}`;
+  let env = `--allow-env=${BASE_ENV}`;
+  const extra: string[] = [];
+
+  let perms: Record<string, unknown> = {};
   const sidecar = join(classesDir, `${className}.json`);
   if (existsSync(sidecar)) {
     try {
-      const perms = JSON.parse(readFileSync(sidecar, 'utf-8'));
-      if (perms.net === true) flags.push('--allow-net');
-      else if (Array.isArray(perms.net))
-        flags.push(`--allow-net=${perms.net.join(',')}`);
-      if (perms.env === true) flags.push('--allow-env');
-      else if (Array.isArray(perms.env))
-        flags[1] = `--allow-env=OBJECTIFY_INPUT,OBJECTIFY_STATE,OBJECTIFY_METHOD,${perms.env.join(',')}`;
-      if (perms.run === true) flags.push('--allow-run');
-      else if (Array.isArray(perms.run))
-        flags.push(`--allow-run=${perms.run.join(',')}`);
-      if (perms.write === true) flags.push('--allow-write');
-      else if (Array.isArray(perms.write))
-        flags.push(`--allow-write=${perms.write.join(',')}`);
-      if (Array.isArray(perms.read)) {
-        flags[0] = `--allow-read=${classesDir},${denoCache},${perms.read.join(',')}`;
-      }
+      perms = JSON.parse(readFileSync(sidecar, 'utf-8')) ?? {};
     } catch {
       // ignore invalid sidecar
     }
   }
 
-  return flags;
+  const strings = (value: unknown): string[] =>
+    Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+  const expand = (value: unknown): string[] =>
+    strings(value).map((path) =>
+      path
+        .replaceAll('$HOME', () => homedir())
+        .replaceAll('$CWD', () => process.cwd())
+        .replaceAll('$OBJECTIFY_DIR', () => dirname(classesDir))
+        .replaceAll('$TMPDIR', () => tmpdir()),
+    );
+  const grant = (name: string, values: string[]) => {
+    if (perms[name] === true) extra.push(`--allow-${name}`);
+    else if (values.length > 0) extra.push(`--allow-${name}=${values.join(',')}`);
+  };
+
+  grant('net', strings(perms.net));
+  if (perms.read === true) read = '--allow-read';
+  else if (Array.isArray(perms.read)) read = `--allow-read=${readBase},${expand(perms.read).join(',')}`;
+  grant('write', expand(perms.write));
+  if (perms.env === true) env = '--allow-env';
+  else if (Array.isArray(perms.env)) env = `--allow-env=${[BASE_ENV, ...strings(perms.env)].join(',')}`;
+  grant('run', strings(perms.run));
+  if (strings(perms.sys).length > 0) extra.push(`--allow-sys=${strings(perms.sys).join(',')}`);
+
+  return [read, env, ...extra];
+}
+
+function tsSchemaExtractor(classPath: string): string {
+  return `const path = "${classPath}";
+try {
+  const source = (await Deno.readTextFile(path)).replace(/\\/\\*[\\s\\S]*?\\*\\/|\\/\\/.*$/gm, "");
+  const base = source.match(/\\bextends\\s+DoBase\\s*<\\s*/);
+  const rest = base ? source.slice(base.index! + base[0].length) : "";
+  const name = rest.match(/^([A-Za-z_$][\\w$]*)\\s*>/)?.[1];
+  if (!base || name === "unknown" || name === "any") {
+    console.log("null");
+  } else if (!name) {
+    throw new Error("the DoBase<T> state type must be a named interface or type alias");
+  } else {
+    const { createGenerator } = await import("npm:ts-json-schema-generator@2.4.0");
+    const generator = createGenerator({
+      path,
+      expose: "all",
+      topRef: false,
+      jsDoc: "extended",
+      skipTypeCheck: true,
+    });
+    console.log(JSON.stringify(generator.createSchema(name)));
+  }
+} catch (e) {
+  console.error(String((e as Error).message).split("\\n")[0]);
+  Deno.exit(1);
+}
+`;
+}
+
+function pySchemaExtractor(classPath: string, className: string): string {
+  return `import sys, json, types, typing, importlib.util
+
+_T = typing.TypeVar('_T')
+
+# Generic, so that the class's __orig_bases__ records the state type.
+class _DoBase(typing.Generic[_T]):
+    pass
+
+_mod = types.ModuleType('objectify')
+_mod.DoBase = _DoBase
+sys.modules['objectify'] = _mod
+
+_spec = importlib.util.spec_from_file_location("_uc", "${classPath}")
+_module = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _module
+_spec.loader.exec_module(_module)
+
+UserClass = getattr(_module, "${className}", None)
+_state_type = None
+for base in getattr(UserClass, '__orig_bases__', []):
+    args = getattr(base, '__args__', ())
+    if args:
+        _state_type = args[0]
+        break
+
+if _state_type is None:
+    print("null"); sys.exit(0)
+
+# by_alias=False: stored state uses field names, not aliases.
+if hasattr(_state_type, 'model_json_schema'):   # pydantic v2
+    print(json.dumps(_state_type.model_json_schema(by_alias=False)))
+    sys.exit(0)
+
+if hasattr(_state_type, 'schema'):              # pydantic v1
+    print(json.dumps(_state_type.schema(by_alias=False)))
+    sys.exit(0)
+
+try:                                            # dataclass, via pydantic
+    import dataclasses
+    from pydantic import TypeAdapter
+    if dataclasses.is_dataclass(_state_type):
+        print(json.dumps(TypeAdapter(_state_type).json_schema()))
+        sys.exit(0)
+except Exception:
+    pass
+
+print("null")
+`;
+}
+
+function lastLine(text: string | undefined): string {
+  return (text ?? '').split('\n').map((l) => l.trim()).filter(Boolean).at(-1) ?? '';
+}
+
+/**
+ * Best-effort: the JSON Schema of the class's state type, or null when there is
+ * no state type, the runtime is missing, or (with a warning) extraction fails.
+ * A Python class is executed to read its type, so it needs the opt-in.
+ */
+export function extractSchema(
+  classFile: ClassFile,
+  className: string,
+  allowUnsandboxedPython: boolean,
+): string | null {
+  const isTs = classFile.lang === 'ts';
+  if (!isTs && !allowUnsandboxedPython) return null;
+
+  let runtime: string;
+  try {
+    runtime = isTs ? findDeno() : findPython();
+  } catch {
+    return null;
+  }
+
+  const tmpPath = tempFile('objectify-extractor-', isTs ? '.ts' : '.py');
+  writeFileSync(
+    tmpPath,
+    isTs ? tsSchemaExtractor(classFile.path) : pySchemaExtractor(classFile.path, className),
+  );
+  const args = isTs
+    ? [
+        'run',
+        `--allow-read=${dirname(classFile.path)},${tmpdir()},${denoCacheDir()}`,
+        '--allow-env',
+        '--allow-net',
+        tmpPath,
+      ]
+    : [tmpPath];
+
+  try {
+    const line = lastLine(
+      execFileSync(runtime, args, {
+        encoding: 'utf-8',
+        env: { ...process.env, NO_COLOR: '1' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    );
+    return line === '' || line === 'null' ? null : JSON.stringify(JSON.parse(line));
+  } catch (error) {
+    const { stderr, message } = error as { stderr?: string; message: string };
+    console.warn(
+      `no schema stored for class '${className}', so its state will not be validated: ` +
+        (lastLine(stderr) || message),
+    );
+    return null;
+  } finally {
+    try { unlinkSync(tmpPath); } catch { /* ignore */ }
+  }
 }
 
 export function runClassMethod(opts: {
@@ -260,9 +434,18 @@ export function runClassMethod(opts: {
   method: string;
   state: unknown;
   input?: unknown;
+  allowUnsandboxedPython?: boolean;
 }): ClassResult {
   const { classesDir, className, method, state, input } = opts;
   const classFile = findClassFile(classesDir, className);
+  if (classFile.lang === 'py' && !opts.allowUnsandboxedPython) {
+    throw new Error(
+      `class '${className}' is a Python class. Python classes run as a plain subprocess with ` +
+        `NO sandboxing (full filesystem/network/process access), unlike TypeScript classes, ` +
+        `which run under Deno's permission model. Pass { allowUnsandboxedPython: true } to ` +
+        `new Objectify() to acknowledge this and proceed.`,
+    );
+  }
 
   const stateJson = JSON.stringify(state ?? {});
   const inputJson = JSON.stringify(input ?? null);
@@ -285,7 +468,7 @@ export function runClassMethod(opts: {
 
     try {
       const flags = buildDenoFlags(classesDir, className);
-      result = execFileSync(deno, ['run', ...flags, tmpPath], {
+      result = execFileSync(deno, ['run', ...flags, importMapFlag(), tmpPath], {
         encoding: 'utf-8',
         env,
       });

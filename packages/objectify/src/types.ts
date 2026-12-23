@@ -45,4 +45,9 @@ export interface ClassResult {
 
 export interface ObjectifyOptions {
   dir?: string;
+  /**
+   * Allow Python classes to run. They run as a plain subprocess with no
+   * sandbox, so `call()` on a Python class throws unless this is true.
+   */
+  allowUnsandboxedPython?: boolean;
 }

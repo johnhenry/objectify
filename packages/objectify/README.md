@@ -95,7 +95,15 @@ tasks.call('done');
 // → [{ id: '...', title: 'write tests', done: true }]
 ```
 
-Class methods execute via Deno (TypeScript) or Python 3 — the same runtimes the CLI uses. State is validated against the class schema on every write.
+Class methods execute via Deno (TypeScript) or Python 3 — the same runtimes the CLI uses. TypeScript classes can `import { DoBase } from 'objectify'`.
+
+**Python classes need an explicit opt-in.** They run as a plain, unsandboxed subprocess with full filesystem, network and process access, so `call()` throws unless the store was opened with it:
+
+```ts
+const store = new Objectify({ allowUnsandboxedPython: true });
+```
+
+**Schema validation.** `create({ class })` reads the class's state type and stores it as a JSON Schema; later writes are validated against it. For TypeScript, `T` in `DoBase<T>` must be a named `interface` or `type`, and Deno must be installed (the first run downloads `ts-json-schema-generator`). For Python, a schema is stored only with `allowUnsandboxedPython`, and dataclass state types also need Pydantic. Without a schema, writes are not validated.
 
 ## API reference
 
@@ -108,6 +116,7 @@ const store = new Objectify(opts?)
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `dir` | `string` | auto-detect | Path to `.objectify/` directory |
+| `allowUnsandboxedPython` | `boolean` | `false` | Allow Python classes to run (no sandbox) |
 
 **Methods:**
 
@@ -135,7 +144,7 @@ const store = new Objectify(opts?)
 |--------|------|---------|-------------|
 | `class` | `string` | — | Filter by class name |
 | `expired` | `boolean` | `false` | Include expired objects |
-| `since` | `string` | — | ISO date or relative duration |
+| `since` | `string` | — | ISO 8601 date/datetime or relative duration (`30s`, `15m`, `2h`, `7d`, `2w`) |
 | `limit` | `number` | `50` | Max results |
 | `offset` | `number` | `0` | Pagination offset |
 
