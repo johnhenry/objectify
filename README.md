@@ -91,7 +91,7 @@ objectify log 3fa8
 
 ## Installation
 
-The easiest way, if you have Node.js 18+:
+The easiest way, if you have Node.js 26+:
 
 ```sh
 npm install -g @johnhenry/objectify-cli
@@ -200,7 +200,7 @@ Both TypeScript and Python classes live together in the same `classes/` director
     TaskList.py       ← Python class (requires python3; .ts takes precedence if both exist)
     Memory.ts
     Counter.py
-  deno.json           ← optional: Deno import map / npm package declarations
+  deno.json           ← written by `init`; not read when a class runs
   deno.lock
   objectify.db        ← SQLite database; all objects + full event history
 ```
@@ -545,6 +545,7 @@ export default class TaskList extends DoBase<TaskListState> {
 - Default export; class name must match the filename
 - Methods must be **arrow functions assigned to class fields** (not prototype methods) — this is what makes `this` bind correctly when the runner extracts the method by name at runtime
 - `this.get()` and `this.set()` are the only state accessors — injected at runtime
+- `import { DoBase } from 'objectify'` is provided by objectify itself; there is nothing to install
 - Return values are serialized to stdout automatically
 - Throw to signal failure — objectify catches and writes to stderr
 - Use `npm:package-name` for npm packages — Deno fetches them automatically
@@ -655,11 +656,11 @@ objectify use 3fa8 pending
 
 When you `objectify create --class=TaskList`, objectify runs a one-time schema extraction and stores the resulting JSON Schema in the database. Every subsequent `set` (direct or via method) is validated against it before writing.
 
-**TypeScript:** uses `ts-json-schema-generator` (fetched by Deno automatically) to derive the schema from the `DoBase<T>` generic parameter.
+**TypeScript:** uses `ts-json-schema-generator` (a pinned version, fetched by Deno automatically) to derive the schema from the `T` in `extends DoBase<T>`. `T` must be a named `interface` or `type` alias; an inline type such as `DoBase<{ count: number }>` gets no schema. Properties that the type does not declare are rejected.
 
-**Python:** walks `__orig_bases__` to find `DoBase[StateType]`, then calls `model_json_schema()` for Pydantic v2, `schema()` for Pydantic v1, or `TypeAdapter(StateType).json_schema()` for dataclasses. Schema extraction is best-effort and skipped silently if Pydantic is not installed.
+**Python:** walks `__orig_bases__` to find `DoBase[StateType]`, then calls `model_json_schema()` for Pydantic v2, `schema()` for Pydantic v1, or `TypeAdapter(StateType).json_schema()` for dataclasses (which needs Pydantic).
 
-If the class file changes (detected by mtime), the schema is re-extracted on next use.
+Schema extraction is best-effort. If it fails (for example, the generator cannot be downloaded, or the class file cannot be loaded), `create` still succeeds, prints a `{"warning": "..."}` line to stderr, and the object is not validated. It is silent when Deno or Python is not installed, or when a dataclass state type is used without Pydantic. The schema is fixed at creation: editing the class file does not change the schema of existing objects.
 
 ---
 

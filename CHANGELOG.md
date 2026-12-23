@@ -8,6 +8,34 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). Version
 
 ## Unreleased
 
+### Security
+
+- The TypeScript adapter no longer runs Python classes unless it is created with
+  `allowUnsandboxedPython: true`, matching the CLI's `--allow-unsandboxed-python`.
+
+### Changed
+
+- Schema validation now takes effect. No schema was stored before, so writes that
+  do not match a class's state type are now rejected for newly created objects.
+  Existing objects are unaffected.
+- `create --class=<Name>` (CLI and adapter) fails when no class file exists.
+- `get --at` rejects a value that is not a version number.
+
+### Fixed
+
+- `class.json` with an `env` key no longer drops the `net`, `read` and `write` grants.
+  Classes that declare `env` now receive all the permissions they list.
+- `import { DoBase } from 'objectify'` resolves in TypeScript classes, and `init` no
+  longer maps `objectify` to an unrelated npm package.
+- Python classes using dataclasses or Pydantic with postponed annotations load.
+- Concurrent writes to one object no longer fail with a `UNIQUE constraint` error.
+- `get --at 2` returns version 2 rather than the latest state.
+- Non-ASCII descriptions and durations no longer panic the CLI.
+- `objectify --version` exists.
+- Adapter: `list()` hides expired objects, `list({ since })` accepts durations,
+  malformed expiry strings and `set(undefined)` are rejected clearly, and Deno
+  permissions follow `class.json` the same way the CLI does.
+
 ### Added
 
 - **musl (Alpine) support for the npm CLI (issue #9).** New
