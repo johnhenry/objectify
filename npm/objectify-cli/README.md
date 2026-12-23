@@ -11,7 +11,7 @@ Full CLI reference, architecture notes, and "designed for agents" docs live at
 
 > **This is the first npm distribution of the `objectify` CLI.** The CLI has
 > existed as a `cargo build --release` / GitHub-release binary before now —
-> this package (and its five per-platform siblings) is a new packaging story,
+> this package (and its per-platform siblings) is a new packaging story,
 > not an import of a previously-published npm package. Versioning starts at
 > `0.0.0`, matching this project's usual convention for a package's first
 > appearance under the `@johnhenry` scope, extended here to cover "first npm

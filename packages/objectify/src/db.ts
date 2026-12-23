@@ -207,13 +207,22 @@ export function writeEvent(
   method: string,
   state: unknown,
 ): number {
-  const version = nextVersion(db, objectId);
-  const stateStr = JSON.stringify(state);
-  const now = new Date().toISOString();
-  db.prepare(
-    'INSERT INTO events (object_id, version, method, state, created_at) VALUES (?, ?, ?, ?, ?)',
-  ).run(objectId, version, method, stateStr, now);
-  return version;
+  const stateStr = JSON.stringify(state) as string | undefined;
+  if (stateStr === undefined) {
+    throw new Error('state must be a JSON value (got undefined, a function or a symbol)');
+  }
+  // IMMEDIATE takes the write lock before reading MAX(version), so that
+  // concurrent writers queue up instead of computing the same version number.
+  return db
+    .transaction(() => {
+      const version = nextVersion(db, objectId);
+      const now = new Date().toISOString();
+      db.prepare(
+        'INSERT INTO events (object_id, version, method, state, created_at) VALUES (?, ?, ?, ?, ?)',
+      ).run(objectId, version, method, stateStr, now);
+      return version;
+    })
+    .immediate();
 }
 
 export function versionCount(
@@ -231,23 +240,38 @@ export function isExpired(obj: ObjectRow): boolean {
   return new Date() > new Date(obj.expiresAt);
 }
 
+const UNIT_MS: Record<string, number> = {
+  s: 1000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+  w: 604_800_000,
+};
+
 export function parseExpiryDuration(s: string): string {
   if (!s) throw new Error('empty expiry string');
 
   const unit = s.at(-1)!;
-  const amount = parseInt(s.slice(0, -1), 10);
-  if (isNaN(amount)) throw new Error(`invalid expiry: ${s}`);
+  const amountStr = s.slice(0, -1);
+  if (!/^[+-]?\d+$/.test(amountStr)) throw new Error(`invalid expiry: ${s}`);
+  const amount = Number(amountStr);
 
-  const multipliers: Record<string, number> = {
-    s: 1000,
-    m: 60_000,
-    h: 3_600_000,
-    d: 86_400_000,
-    w: 604_800_000,
-  };
-
-  const ms = multipliers[unit];
+  const ms = UNIT_MS[unit];
   if (!ms) throw new Error(`invalid expiry unit '${unit}'. Use: s, m, h, d, w`);
 
   return new Date(Date.now() + amount * ms).toISOString();
+}
+
+/** A relative duration (counted back from now) or an ISO 8601 date/datetime. */
+export function parseSinceFilter(s: string): string {
+  const relative = /^([+-]?\d+)([smhdw])$/.exec(s);
+  if (relative) {
+    const ms = Number(relative[1]) * UNIT_MS[relative[2]];
+    return new Date(Date.now() - ms).toISOString();
+  }
+  // A datetime without a zone is read as UTC, like the stored timestamps.
+  const zoneless = /^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(s);
+  const date = new Date(zoneless ? `${s.replace(' ', 'T')}Z` : s);
+  if (isNaN(date.getTime())) throw new Error(`invalid date/duration: ${s}`);
+  return date.toISOString();
 }

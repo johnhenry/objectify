@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import type Database from 'better-sqlite3';
-import { validateClassName } from './runner.js';
+import { extractSchema, findClassFile } from './runner.js';
 import {
   openDb,
   resolveId,
@@ -11,6 +11,7 @@ import {
   writeEvent,
   versionCount,
   parseExpiryDuration,
+  parseSinceFilter,
 } from './db.js';
 import { newId } from './id.js';
 import { ObjectRef } from './object-ref.js';
@@ -39,29 +40,35 @@ export class Objectify {
   private db: Database.Database;
   private dir: string;
   private classesDir: string;
+  private allowUnsandboxedPython: boolean;
 
   constructor(opts?: ObjectifyOptions) {
     this.dir = opts?.dir ?? findDir();
     this.classesDir = join(this.dir, 'classes');
+    this.allowUnsandboxedPython = opts?.allowUnsandboxedPython ?? false;
     const dbPath = join(this.dir, 'objectify.db');
     this.db = openDb(dbPath);
   }
 
   create(opts?: CreateOptions): string {
-    if (opts?.class !== undefined && opts.class !== null) {
-      validateClassName(opts.class);
-    }
+    const classFile =
+      opts?.class !== undefined && opts.class !== null
+        ? findClassFile(this.classesDir, opts.class) // validates the name too
+        : null;
     const id = newId();
     const now = new Date().toISOString();
     const expiresAt = opts?.expire
       ? parseExpiryDuration(opts.expire)
+      : null;
+    const schema = classFile
+      ? extractSchema(classFile, opts!.class!, this.allowUnsandboxedPython)
       : null;
 
     this.db
       .prepare(
         'INSERT INTO objects (id, class, description, schema, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)',
       )
-      .run(id, opts?.class ?? null, opts?.description ?? null, null, now, expiresAt);
+      .run(id, opts?.class ?? null, opts?.description ?? null, schema, now, expiresAt);
 
     writeEvent(this.db, id, 'create', null);
     return displayId(this.db, id);
@@ -74,7 +81,7 @@ export class Objectify {
 
   use(idPrefix: string): ObjectRef {
     const id = resolveId(this.db, idPrefix);
-    return new ObjectRef(this.db, id, this.classesDir);
+    return new ObjectRef(this.db, id, this.classesDir, this.allowUnsandboxedPython);
   }
 
   inspect(idPrefix: string): InspectResult {
@@ -98,8 +105,9 @@ export class Objectify {
     const params: unknown[] = [];
 
     if (!opts?.expired) {
+      // julianday() compares instants; the stored text is ISO 8601 with a "T".
       conditions.push(
-        "(expires_at IS NULL OR expires_at > datetime('now'))",
+        "(expires_at IS NULL OR julianday(expires_at) > julianday('now'))",
       );
     }
     if (opts?.class) {
@@ -107,8 +115,8 @@ export class Objectify {
       params.push(opts.class);
     }
     if (opts?.since) {
-      conditions.push('created_at >= ?');
-      params.push(opts.since);
+      conditions.push('julianday(created_at) >= julianday(?)');
+      params.push(parseSinceFilter(opts.since));
     }
 
     const where =

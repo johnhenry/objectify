@@ -15,7 +15,9 @@ import { newId } from './id.js';
 import { runClassMethod } from './runner.js';
 import type { LogEntry } from './types.js';
 
-const ajv = new Ajv();
+// Schemas come from Pydantic or ts-json-schema-generator, which use keywords
+// and formats that Ajv's strict mode rejects.
+const ajv = new Ajv({ strict: false, validateFormats: false });
 
 export class ObjectRef {
   readonly id: string;
@@ -25,6 +27,7 @@ export class ObjectRef {
     private db: Database.Database,
     fullId: string,
     private classesDir: string,
+    private allowUnsandboxedPython = false,
   ) {
     this.id = fullId;
     this.shortId = displayId(db, fullId);
@@ -127,6 +130,7 @@ export class ObjectRef {
       method,
       state: currentState,
       input,
+      allowUnsandboxedPython: this.allowUnsandboxedPython,
     });
 
     if (result.stateChanged && result.state !== null) {

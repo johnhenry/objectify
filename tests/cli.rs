@@ -1,0 +1,210 @@
+//! Black-box tests: drive the built `objectify` binary against a temp store.
+//! Tests that need Deno or Python skip when the runtime is not installed.
+
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_objectify"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+fn ok(dir: &Path, args: &[&str]) -> Value {
+    let out = run(dir, args);
+    assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// Assert a clean failure (exit 1 with a JSON error, not a panic) and return the message.
+fn err(dir: &Path, args: &[&str]) -> String {
+    let out = run(dir, args);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(1), "{:?}: {}", args, stderr);
+    let v: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    v["error"].as_str().unwrap().to_string()
+}
+
+fn store() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    ok(dir.path(), &["init"]);
+    dir
+}
+
+fn class(dir: &Path, file: &str, source: &str) {
+    std::fs::write(dir.join(".objectify/classes").join(file), source).unwrap();
+}
+
+fn create(dir: &Path, args: &[&str]) -> String {
+    let mut all = vec!["create"];
+    all.extend_from_slice(args);
+    ok(dir, &all).as_str().unwrap().to_string()
+}
+
+fn has(bin: &str) -> bool {
+    Command::new(bin).arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+#[test]
+fn version_flag() {
+    let dir = TempDir::new().unwrap();
+    let out = run(dir.path(), &["--version"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
+}
+
+#[test]
+fn non_ascii_durations_are_errors_not_panics() {
+    let dir = store();
+    assert!(err(dir.path(), &["create", "--expire=é"]).contains("invalid expiry"));
+    assert!(err(dir.path(), &["create", "--expire=5é"]).contains("invalid expiry"));
+    assert!(err(dir.path(), &["list", "--since=é"]).contains("invalid date/duration"));
+}
+
+#[test]
+fn get_at_accepts_both_forms_and_rejects_bad_versions() {
+    let dir = store();
+    let id = create(dir.path(), &[]);
+    ok(dir.path(), &["use", &id, "set", "1"]);
+    ok(dir.path(), &["use", &id, "set", "2"]);
+    assert_eq!(ok(dir.path(), &["use", &id, "get", "--at=2"]), json!(1));
+    assert_eq!(ok(dir.path(), &["use", &id, "get", "--at", "2"]), json!(1));
+    assert!(err(dir.path(), &["use", &id, "get", "--at=abc"]).contains("invalid version"));
+    assert!(err(dir.path(), &["use", &id, "get", "--at"]).contains("--at"));
+}
+
+#[test]
+fn create_rejects_a_class_with_no_file() {
+    let dir = store();
+    assert!(err(dir.path(), &["create", "--class=Nope"]).contains("class 'Nope' not found"));
+    assert_eq!(ok(dir.path(), &["list"]), json!([]));
+}
+
+#[test]
+fn concurrent_writes_all_succeed() {
+    let dir = store();
+    let id = create(dir.path(), &[]);
+    for _round in 0..4 {
+        let children: Vec<_> = (0..30)
+            .map(|_| {
+                Command::new(env!("CARGO_BIN_EXE_objectify"))
+                    .args(["use", &id, "set", "1"])
+                    .current_dir(dir.path())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    assert_eq!(ok(dir.path(), &["inspect", &id])["versions"], json!(121));
+}
+
+// Python class execution on Windows is not covered here.
+#[cfg(unix)]
+mod python {
+    use super::*;
+
+    const FLAG: &str = "--allow-unsandboxed-python";
+
+    #[test]
+    fn state_type_schema_is_stored_and_enforced() {
+        if !has("python3") {
+            return;
+        }
+        let dir = store();
+        // A stand-in for a Pydantic model, so the test needs no third-party package.
+        class(
+            dir.path(),
+            "Typed.py",
+            "from objectify import DoBase\n\
+             class State:\n    @classmethod\n    def model_json_schema(cls, **_):\n        \
+             return {'type': 'object', 'properties': {'n': {'type': 'integer'}}}\n\
+             class Typed(DoBase[State]):\n    pass\n",
+        );
+        let id = create(dir.path(), &["--class=Typed", FLAG]);
+        ok(dir.path(), &["use", &id, "set", r#"{"n":1}"#]);
+        assert!(err(dir.path(), &["use", &id, "set", r#"{"n":"no"}"#]).contains("schema validation"));
+    }
+
+    #[test]
+    fn dataclass_with_postponed_annotations_runs() {
+        if !has("python3") {
+            return;
+        }
+        let dir = store();
+        class(
+            dir.path(),
+            "Counter.py",
+            "from __future__ import annotations\n\
+             from dataclasses import dataclass\n\
+             from objectify import DoBase\n\
+             @dataclass\nclass State:\n    value: int = 0\n\
+             class Counter(DoBase[State]):\n    async def increment(self):\n        \
+             await self.set(State(value=1))\n        return 1\n",
+        );
+        let id = create(dir.path(), &["--class=Counter", FLAG]);
+        assert_eq!(ok(dir.path(), &["use", &id, FLAG, "increment"]), json!(1));
+        ok(dir.path(), &["classes", "Counter"]);
+    }
+}
+
+mod typescript {
+    use super::*;
+
+    const CLASS: &str = "import { DoBase } from 'objectify';\n\
+        interface State { n: number }\n\
+        export default class Num extends DoBase<State> {\n  \
+          put = async ({ n }: { n: unknown }) => { await this.set({ n } as State); };\n}\n";
+
+    #[test]
+    fn objectify_import_resolves_and_schema_is_enforced() {
+        if !has("deno") {
+            return;
+        }
+        let dir = store();
+        class(dir.path(), "Num.ts", CLASS);
+        let id = create(dir.path(), &["--class=Num"]);
+        ok(dir.path(), &["use", &id, "put", "-p:n", "1"]);
+        assert_eq!(ok(dir.path(), &["use", &id, "get"]), json!({ "n": 1 }));
+        assert_eq!(ok(dir.path(), &["classes", "Num"])["methods"][0]["name"], json!("put"));
+        assert!(err(dir.path(), &["use", &id, "put", "-p:n", "no"]).contains("schema validation"));
+        assert!(err(dir.path(), &["use", &id, "set", r#"{"n":"no"}"#]).contains("schema validation"));
+    }
+
+    #[test]
+    fn declaring_env_keeps_other_permissions() {
+        if !has("deno") {
+            return;
+        }
+        let dir = store();
+        class(
+            dir.path(),
+            "Perm.ts",
+            "export default class Perm {\n  check = async () => ({\n    \
+             net: (await Deno.permissions.query({ name: 'net' })).state,\n    \
+             write: (await Deno.permissions.query({ name: 'write' })).state,\n  });\n}\n",
+        );
+        class(dir.path(), "Perm.json", r#"{"net": true, "write": true, "env": ["HOME"]}"#);
+        let id = create(dir.path(), &["--class=Perm"]);
+        assert_eq!(
+            ok(dir.path(), &["use", &id, "check"]),
+            json!({ "net": "granted", "write": "granted" })
+        );
+    }
+}
+
+#[test]
+fn init_does_not_map_objectify_to_an_unrelated_package() {
+    let dir = store();
+    let config = std::fs::read_to_string(dir.path().join(".objectify/deno.json")).unwrap();
+    assert!(!config.contains("npm:objectify"), "{}", config);
+}

@@ -6,13 +6,23 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Objectify } from './objectify.js';
 import { openDb } from './db.js';
-import { findClassFile } from './runner.js';
+import { buildDenoFlags, findClassFile } from './runner.js';
+import { spawn, spawnSync } from 'node:child_process';
 
-function withStore(fn: (store: Objectify) => void): void {
+function writeClass(dir: string, file: string, source: string): void {
+  mkdirSync(join(dir, 'classes'), { recursive: true });
+  writeFileSync(join(dir, 'classes', file), source);
+}
+
+function installed(bin: string): boolean {
+  return spawnSync(bin, ['--version']).status === 0;
+}
+
+function withStore(fn: (store: Objectify, dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'objectify-test-'));
   const store = new Objectify({ dir });
   try {
-    fn(store);
+    fn(store, dir);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -93,7 +103,8 @@ test('fork creates an independent copy with its own history', () => {
 });
 
 test('list filters by class and respects limit', () => {
-  withStore((store) => {
+  withStore((store, dir) => {
+    writeClass(dir, 'Widget.ts', '');
     store.create({ description: 'a' });
     store.create({ description: 'b', class: 'Widget' });
 
@@ -241,7 +252,9 @@ test('create rejects class names that could escape the classes directory', () =>
 });
 
 test('create accepts simple identifier class names', () => {
-  withStore((store) => {
+  withStore((store, dir) => {
+    writeClass(dir, 'TaskList.ts', '');
+    writeClass(dir, 'task_list-2.ts', '');
     store.create({ class: 'TaskList' });
     store.create({ class: 'task_list-2' });
   });
@@ -263,6 +276,163 @@ test('findClassFile never resolves outside the classes directory', () => {
     }
     writeFileSync(join(classes, 'Good.py'), '');
     assert.equal(findClassFile(classes, 'Good').lang, 'py');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── list filters, input validation ─────────────────────────────────────────
+
+test('list leaves out expired objects', () => {
+  withStore((store) => {
+    const keep = store.create({ expire: '1d' });
+    store.create({ expire: '-1s' });
+    assert.deepEqual(store.list().map((o) => o.shortId), [keep]);
+    assert.equal(store.list({ expired: true }).length, 2);
+  });
+});
+
+test('list since accepts relative durations and ISO dates', () => {
+  withStore((store) => {
+    store.create();
+    assert.equal(store.list({ since: '1d' }).length, 1);
+    assert.equal(store.list({ since: '3d' }).length, 1);
+    assert.equal(store.list({ since: '2000-01-01' }).length, 1);
+    assert.equal(store.list({ since: '2999-01-01T00:00:00Z' }).length, 0);
+    assert.throws(() => store.list({ since: 'yesterday' }), /invalid date\/duration/);
+  });
+});
+
+test('create rejects malformed expiry durations', () => {
+  withStore((store) => {
+    for (const bad of ['1.9d', '5abcs', 'd', ' 1d']) {
+      assert.throws(() => store.create({ expire: bad }), /invalid expiry/, bad);
+    }
+  });
+});
+
+test('set(undefined) fails with a readable error', () => {
+  withStore((store) => {
+    const ref = store.use(store.create());
+    assert.throws(() => ref.set(undefined), /state must be a JSON value/);
+  });
+});
+
+test('create rejects a class with no file', () => {
+  withStore((store) => {
+    assert.throws(() => store.create({ class: 'Nope' }), /class 'Nope' not found/);
+    assert.equal(store.list().length, 0);
+  });
+});
+
+test('concurrent writers from separate processes all succeed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'objectify-test-'));
+  const store = new Objectify({ dir });
+  try {
+    const id = store.create();
+    const script = `
+      import { Objectify } from ${JSON.stringify(new URL('./objectify.js', import.meta.url).href)};
+      const ref = new Objectify({ dir: ${JSON.stringify(dir)} }).use(${JSON.stringify(id)});
+      for (let i = 0; i < 100; i++) ref.set(i);
+    `;
+    const codes = await Promise.all(
+      Array.from({ length: 8 }, () => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+          stdio: ['ignore', 'ignore', 'inherit'],
+        });
+        return new Promise((resolve) => child.on('close', resolve));
+      }),
+    );
+    assert.deepEqual(codes, Array(8).fill(0));
+    assert.equal(store.use(id).log().length, 801);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── class execution and schema ─────────────────────────────────────────────
+
+// A stand-in for a Pydantic model, so the tests need no third-party package.
+const PY_CLASS = `from __future__ import annotations
+from dataclasses import dataclass
+from objectify import DoBase
+
+@dataclass
+class Unused:
+    n: int = 0
+
+class State:
+    @classmethod
+    def model_json_schema(cls, **_):
+        return {'type': 'object', 'properties': {'n': {'type': 'integer'}}}
+
+class Typed(DoBase[State]):
+    async def put(self):
+        await self.set({'n': 1})
+        return 1
+`;
+
+const noPython = process.platform === 'win32' || !installed('python3');
+
+test('Python classes do not run without allowUnsandboxedPython', { skip: noPython }, () => {
+  withStore((store, dir) => {
+    writeClass(dir, 'Typed.py', PY_CLASS);
+    const ref = store.use(store.create({ class: 'Typed' }));
+    assert.throws(() => ref.call('put'), /allowUnsandboxedPython/);
+    assert.equal(ref.log().length, 1);
+  });
+});
+
+test('with the opt-in, a Python class runs and its schema is enforced', { skip: noPython }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'objectify-test-'));
+  const store = new Objectify({ dir, allowUnsandboxedPython: true });
+  try {
+    writeClass(dir, 'Typed.py', PY_CLASS);
+    const ref = store.use(store.create({ class: 'Typed' }));
+    assert.equal(ref.call('put'), 1);
+    assert.deepEqual(ref.get(), { n: 1 });
+    assert.throws(() => ref.set({ n: 'no' }), /schema validation failed/);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a TypeScript class can import from 'objectify' and gets a schema", { skip: !installed('deno') }, () => {
+  withStore((store, dir) => {
+    writeClass(
+      dir,
+      'Num.ts',
+      `import { DoBase } from 'objectify';
+       interface State { n: number }
+       export default class Num extends DoBase<State> {
+         put = async ({ n }: State) => { await this.set({ n }); };
+       }`,
+    );
+    const ref = store.use(store.create({ class: 'Num' }));
+    ref.call('put', { n: 1 });
+    assert.deepEqual(ref.get(), { n: 1 });
+    assert.throws(() => ref.call('put', { n: 'no' }), /schema validation failed/);
+    assert.throws(() => ref.set({ n: 'no' }), /schema validation failed/);
+  });
+});
+
+test('Deno flags follow the sidecar the same way the CLI does', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'objectify-test-'));
+  try {
+    writeClass(
+      dir,
+      'P.json',
+      JSON.stringify({ read: true, write: ['$OBJECTIFY_DIR/out'], sys: ['osRelease'], net: [] }),
+    );
+    const flags = buildDenoFlags(join(dir, 'classes'), 'P');
+    assert.equal(flags[0], '--allow-read');
+    assert.ok(flags.includes(`--allow-write=${dir}/out`), flags.join(' '));
+    assert.ok(flags.includes('--allow-sys=osRelease'), flags.join(' '));
+    assert.ok(!flags.some((f) => f.startsWith('--allow-net')), flags.join(' '));
+    const cache = buildDenoFlags(join(dir, 'classes'), 'None')[0];
+    assert.ok(process.platform === 'darwin' || !cache.includes('Library/Caches'), cache);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

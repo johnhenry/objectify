@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::IsTerminal;
@@ -13,6 +13,7 @@ use rand::Rng;
 #[derive(Parser)]
 #[command(
     name = "objectify",
+    version,
     about = "Persistent, versioned JSON objects backed by SQLite",
     long_about = "Persistent, versioned JSON objects backed by SQLite.\n\n\
         Every object is an append-only log of full JSON snapshots. \
@@ -488,7 +489,7 @@ fn parse_expiry_duration(s: &str) -> Result<String> {
         bail!("empty expiry string");
     }
     let unit = s.chars().last().unwrap();
-    let amount_str = &s[..s.len() - 1];
+    let amount_str = &s[..s.len() - unit.len_utf8()];
     let amount: i64 = amount_str
         .parse()
         .map_err(|_| anyhow!("invalid expiry: {}", s))?;
@@ -546,6 +547,15 @@ fn human_relative(dt_str: &str) -> String {
     else if secs < 86400 * 7 { format!("{} days ago", secs / 86400) }
     else if secs < 86400 * 30 { format!("{} weeks ago", secs / (86400 * 7)) }
     else { dt.format("%Y-%m-%d").to_string() }
+}
+
+/// Shorten a description for the `list` table, counting characters, not bytes.
+fn truncate_description(s: &str) -> String {
+    if s.chars().count() > 20 {
+        format!("{}…", s.chars().take(19).collect::<String>())
+    } else {
+        s.to_string()
+    }
 }
 
 fn human_expiry(expires_at: Option<&str>) -> String {
@@ -626,6 +636,9 @@ fn next_version(conn: &Connection, object_id: &str) -> Result<u64> {
 }
 
 fn write_event(conn: &Connection, object_id: &str, method: &str, state: &Value) -> Result<u64> {
+    // Take the write lock before reading MAX(version), so that concurrent
+    // writers queue up instead of computing the same version number.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let version = next_version(conn, object_id)?;
     let state_str = serde_json::to_string(state)?;
     let now = Utc::now().to_rfc3339();
@@ -633,6 +646,7 @@ fn write_event(conn: &Connection, object_id: &str, method: &str, state: &Value) 
         "INSERT INTO events (object_id, version, method, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![object_id, version as i64, method, state_str, now],
     )?;
+    tx.commit()?;
     Ok(version)
 }
 
@@ -732,6 +746,33 @@ struct ClassResult {
     state: Option<Value>,
 }
 
+/// The module a TypeScript class gets from `import { DoBase } from 'objectify'`.
+/// `get`/`set` are replaced on each instance by the runner.
+const DOBASE_TS: &str = "export class DoBase<T = unknown> {\n\
+    get(): Promise<T> { return Promise.resolve({} as T); }\n\
+    set(_state: T): Promise<void> { return Promise.resolve(); }\n\
+}\n";
+
+fn data_url(mime: &str, body: &str) -> String {
+    let mut url = format!("data:{},", mime);
+    for b in body.bytes() {
+        if b.is_ascii_alphanumeric() {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{:02X}", b));
+        }
+    }
+    url
+}
+
+/// Deno flag that makes the bare specifier `objectify` resolve to `DOBASE_TS`.
+fn import_map_flag() -> String {
+    let map = serde_json::json!({
+        "imports": { "objectify": data_url("application/typescript", DOBASE_TS) }
+    });
+    format!("--import-map={}", data_url("application/json", &map.to_string()))
+}
+
 fn generate_runner_script(class_file: &Path) -> String {
     let class_path = class_file.display();
     format!(
@@ -801,6 +842,7 @@ sys.modules['objectify'] = _objectify_mod
 # ── Load the user's class file ──
 _spec = importlib.util.spec_from_file_location("_user_class", "{class_path}")
 _module = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _module   # dataclasses and Pydantic look the module up here
 _spec.loader.exec_module(_module)
 UserClass = getattr(_module, "{class_name}")
 
@@ -965,19 +1007,20 @@ fn build_deno_flags(ctx: &ObjectifyContext, perms: &Value) -> Vec<String> {
     }
 
     if let Some(env) = perms.get("env") {
-        flags.retain(|f| f.starts_with("--allow-env"));
         let base = "OBJECTIFY_INPUT,OBJECTIFY_STATE,OBJECTIFY_METHOD";
-        match env {
-            Value::Bool(true) => flags.push("--allow-env".to_string()),
+        let flag = match env {
+            Value::Bool(true) => Some("--allow-env".to_string()),
             Value::Array(vars) => {
-                let extra: Vec<&str> = vars.iter().filter_map(|v| v.as_str()).collect();
-                if extra.is_empty() {
-                    flags.push(format!("--allow-env={}", base));
-                } else {
-                    flags.push(format!("--allow-env={},{}", base, extra.join(",")));
-                }
+                let mut names = vec![base];
+                names.extend(vars.iter().filter_map(|v| v.as_str()));
+                Some(format!("--allow-env={}", names.join(",")))
             }
-            _ => {}
+            _ => None,
+        };
+        // Replace only the base --allow-env flag; other grants stay.
+        if let Some(flag) = flag {
+            flags.retain(|f| !f.starts_with("--allow-env"));
+            flags.push(flag);
         }
     }
 
@@ -1066,6 +1109,7 @@ fn run_ts_method(
     let mut cmd = std::process::Command::new(&deno);
     cmd.arg("run");
     for flag in &flags { cmd.arg(flag); }
+    cmd.arg(import_map_flag());
     cmd.arg(tmpfile.path());
     cmd.env("OBJECTIFY_STATE",  state_json);
     cmd.env("OBJECTIFY_METHOD", method);
@@ -1117,7 +1161,8 @@ fn invoke_runner(mut cmd: std::process::Command, method: &str) -> Result<ClassRe
 // ─── SCHEMA EXTRACTION ───────────────────────────────────────────────────────
 
 /// Best-effort: extract a JSON Schema for the class's state type.
-/// Returns None silently if the toolchain is unavailable or extraction fails.
+/// Returns None if the toolchain is unavailable or the class declares no state
+/// type; if extraction fails, also prints a warning to stderr.
 ///
 /// Python classes are NOT sandboxed the way TypeScript classes are (TypeScript
 /// runs under Deno's permission model; Python is a plain, unrestricted
@@ -1130,7 +1175,7 @@ fn extract_schema(
     allow_unsandboxed_python: bool,
 ) -> Result<Option<String>> {
     match find_class_file(ctx, class_name) {
-        Ok((file, ClassLang::TypeScript)) => extract_ts_schema(&file),
+        Ok((file, ClassLang::TypeScript)) => extract_ts_schema(&file, class_name),
         Ok((file, ClassLang::Python)) => {
             if !allow_unsandboxed_python {
                 bail!(unsandboxed_python_error(class_name));
@@ -1153,25 +1198,39 @@ fn unsandboxed_python_error(class_name: &str) -> String {
     )
 }
 
-fn extract_ts_schema(class_file: &Path) -> Result<Option<String>> {
+fn extract_ts_schema(class_file: &Path, class_name: &str) -> Result<Option<String>> {
     let deno = match find_deno() {
         Ok(d) => d,
         Err(_) => return Ok(None),
     };
 
+    // Only the `T` in `extends DoBase<T>` is turned into a schema, and it has to
+    // be a named type. The generator version is pinned.
     let extractor = format!(
-        r#"import {{ createGenerator }} from "npm:ts-json-schema-generator";
-const generator = createGenerator({{
-  path: "{}",
-  expose: "all",
-  topRef: false,
-  jsDoc: "extended",
-}});
+        r#"const path = "{}";
 try {{
-  const schema = generator.createSchema("*");
-  console.log(JSON.stringify(schema));
-}} catch (_e) {{
-  console.log("null");
+  const source = (await Deno.readTextFile(path)).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  const base = source.match(/\bextends\s+DoBase\s*<\s*/);
+  const rest = base ? source.slice(base.index! + base[0].length) : "";
+  const name = rest.match(/^([A-Za-z_$][\w$]*)\s*>/)?.[1];
+  if (!base || name === "unknown" || name === "any") {{
+    console.log("null");
+  }} else if (!name) {{
+    throw new Error("the DoBase<T> state type must be a named interface or type alias");
+  }} else {{
+    const {{ createGenerator }} = await import("npm:ts-json-schema-generator@2.4.0");
+    const generator = createGenerator({{
+      path,
+      expose: "all",
+      topRef: false,
+      jsDoc: "extended",
+      skipTypeCheck: true,
+    }});
+    console.log(JSON.stringify(generator.createSchema(name)));
+  }}
+}} catch (e) {{
+  console.error(String((e as Error).message).split("\n")[0]);
+  Deno.exit(1);
 }}
 "#,
         class_file.display()
@@ -1199,9 +1258,10 @@ try {{
         .arg("--allow-env")
         .arg("--allow-net")
         .arg(tmpfile.path())
+        .env("NO_COLOR", "1")
         .output();
 
-    schema_from_output(out)
+    Ok(schema_from_output(class_name, out))
 }
 
 fn extract_py_schema(class_file: &Path, class_name: &str) -> Result<Option<String>> {
@@ -1215,10 +1275,13 @@ fn extract_py_schema(class_file: &Path, class_name: &str) -> Result<Option<Strin
     // dataclass fields via pydantic's TypeAdapter.
     let extractor = format!(
         r#"
-import sys, json, types, importlib.util
+import sys, json, types, typing, importlib.util
 
-class _DoBase:
-    def __class_getitem__(cls, _item): return cls
+_T = typing.TypeVar('_T')
+
+# Generic, so that the class's __orig_bases__ records the state type.
+class _DoBase(typing.Generic[_T]):
+    pass
 
 _mod = types.ModuleType('objectify')
 _mod.DoBase = _DoBase
@@ -1226,10 +1289,8 @@ sys.modules['objectify'] = _mod
 
 _spec = importlib.util.spec_from_file_location("_uc", "{class_path}")
 _module = importlib.util.module_from_spec(_spec)
-try:
-    _spec.loader.exec_module(_module)
-except Exception as e:
-    print("null"); sys.exit(0)
+sys.modules[_spec.name] = _module
+_spec.loader.exec_module(_module)
 
 UserClass = getattr(_module, "{class_name}", None)
 if UserClass is None:
@@ -1248,12 +1309,13 @@ if _state_type is None:
 
 # pydantic v2
 if hasattr(_state_type, 'model_json_schema'):
-    print(json.dumps(_state_type.model_json_schema()))
+    # by_alias=False: stored state uses field names, not aliases.
+    print(json.dumps(_state_type.model_json_schema(by_alias=False)))
     sys.exit(0)
 
 # pydantic v1
 if hasattr(_state_type, 'schema'):
-    print(json.dumps(_state_type.schema()))
+    print(json.dumps(_state_type.schema(by_alias=False)))
     sys.exit(0)
 
 # dataclass via pydantic TypeAdapter (pydantic v2)
@@ -1283,19 +1345,48 @@ print("null")
         .arg(tmpfile.path())
         .output();
 
-    schema_from_output(out)
+    Ok(schema_from_output(class_name, out))
 }
 
+/// Read the extractor's last line of output; only a usable schema is stored.
 fn schema_from_output(
+    class_name: &str,
     out: std::io::Result<std::process::Output>,
-) -> Result<Option<String>> {
-    match out {
+) -> Option<String> {
+    let last_line = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    let failure = match out {
         Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if s.is_empty() || s == "null" { Ok(None) } else { Ok(Some(s)) }
+            let line = last_line(&o.stdout);
+            if line.is_empty() || line == "null" {
+                return None;
+            }
+            match serde_json::from_str::<Value>(&line) {
+                Ok(schema) => match jsonschema::JSONSchema::compile(&schema) {
+                    Ok(_) => return Some(line),
+                    Err(e) => e.to_string(),
+                },
+                Err(e) => e.to_string(),
+            }
         }
-        _ => Ok(None),
-    }
+        Ok(o) => last_line(&o.stderr),
+        Err(e) => e.to_string(),
+    };
+    let warning = serde_json::json!({
+        "warning": format!(
+            "no schema stored for class '{}', so its state will not be validated: {}",
+            class_name, failure
+        )
+    });
+    eprintln!("{}", warning);
+    None
 }
 
 // ─── COMMANDS ────────────────────────────────────────────────────────────────
@@ -1316,7 +1407,7 @@ fn cmd_init(global: bool) -> Result<()> {
     std::fs::create_dir_all(dir.join("classes"))?;
     std::fs::write(
         dir.join("deno.json"),
-        r#"{"imports": {"objectify": "npm:objectify"}}"#,
+        r#"{"imports": {}}"#,
     )?;
 
     let conn = Connection::open(dir.join("objectify.db"))?;
@@ -1338,6 +1429,7 @@ fn cmd_create(
     // name is ever stored on an object or used to touch the filesystem.
     if let Some(ref class_name) = class {
         validate_class_name(class_name)?;
+        find_class_file(ctx, class_name)?;
     }
 
     let conn = ctx.open_db()?;
@@ -1486,11 +1578,7 @@ fn cmd_list(
             let sid = display_id(&conn, id);
             let class_str = class.as_deref().unwrap_or("-");
             let desc_str = desc.as_deref().unwrap_or("-");
-            let desc_truncated = if desc_str.len() > 20 {
-                format!("{}…", &desc_str[..19])
-            } else {
-                desc_str.to_string()
-            };
+            let desc_truncated = truncate_description(desc_str);
             println!(
                 "{:<8} {:<12} {:<22} {:<5} {:<16} {}",
                 sid,
@@ -1605,11 +1693,20 @@ fn cmd_use(
     match subcommand {
         "get" => {
             // Parse optional --at=<version>
-            let at_version = args
-                .iter()
-                .find(|a| a.starts_with("--at="))
-                .and_then(|a| a.strip_prefix("--at="))
-                .and_then(|v| v.parse::<u64>().ok());
+            let mut at_version = None;
+            let mut rest = args[1..].iter();
+            while let Some(arg) = rest.next() {
+                let raw = if arg == "--at" {
+                    Some(rest.next().ok_or_else(|| anyhow!("--at requires a version number"))?.as_str())
+                } else {
+                    arg.strip_prefix("--at=")
+                };
+                if let Some(v) = raw {
+                    at_version = Some(
+                        v.parse::<u64>().map_err(|_| anyhow!("invalid version: {}", v))?,
+                    );
+                }
+            }
             let state = get_state_at(&conn, &id, at_version)?;
             print_json(&state);
         }
@@ -1826,6 +1923,7 @@ sys.modules['objectify'] = _mod
 _spec = importlib.util.spec_from_file_location("_uc", "{class_path}")
 _module = importlib.util.module_from_spec(_spec)
 _module.__package__ = ""
+sys.modules[_spec.name] = _module
 _spec.loader.exec_module(_module)
 UserClass = getattr(_module, "{class_name}", None)
 if UserClass is None:
@@ -1889,6 +1987,7 @@ fn extract_methods(ctx: &ObjectifyContext, class_name: &str) -> Result<Vec<Metho
             for flag in &flags {
                 cmd.arg(flag);
             }
+            cmd.arg(import_map_flag());
             cmd.arg(tmpfile.path());
 
             let output = cmd.output()?;
@@ -2192,6 +2291,16 @@ mod tests {
     /// Shorthand to build a `Vec<String>` from string literals.
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    // ── list table ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn truncate_description_counts_characters() {
+        assert_eq!(truncate_description("short"), "short");
+        let accented = "é".repeat(30);
+        assert_eq!(truncate_description(&accented), format!("{}…", "é".repeat(19)));
+        assert_eq!(truncate_description(&"é".repeat(20)), "é".repeat(20));
     }
 
     // ── init_schema ───────────────────────────────────────────────────────────

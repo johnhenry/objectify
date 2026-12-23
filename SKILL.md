@@ -30,8 +30,9 @@ examples directly from the binary.
 - **No registration** — drop a `.ts` or `.py` file in `.objectify/classes/`, objectify discovers
   it by filename. TypeScript takes precedence when both exist for the same name.
 - **Local `.objectify/` takes precedence** over `~/.objectify/`. Both can coexist.
-- **Schema validation** is derived from the `DoBase<T>` generic at class creation time. Invalid
-  `set` calls fail loudly before writing anything.
+- **Schema validation** is derived from the `DoBase<T>` generic at object creation time (for
+  TypeScript, `T` must be a named `interface` or `type`). Invalid writes fail loudly before
+  writing anything.
 - **History is append-only** — rewind writes a new version, never deletes.
 - **Expired objects warn on stderr but still work** until `objectify gc` removes them.
 
