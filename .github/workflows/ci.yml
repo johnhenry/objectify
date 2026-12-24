@@ -86,7 +86,7 @@ jobs:
             export PATH="/dist:$PATH"
             objectify --version
             objectify init
-            id=$(objectify create "alpine smoke test")
+            id=$(objectify create "alpine smoke test" | tr -d \") # prints a JSON string
             objectify use "$id" set "{\"n\":1}"
             objectify use "$id" get | tee out.json
             grep -q n out.json
