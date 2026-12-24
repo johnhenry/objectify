@@ -38,3 +38,56 @@ jobs:
 
       - name: cargo test --release
         run: cargo test --release --locked
+
+  # Static arm64 musl (Alpine) build. Build, test and run only: read-only token,
+  # no secrets, no id-token, nothing uploaded, so this job cannot publish.
+  musl-arm64:
+    name: musl build (linux-arm64-musl)
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    env:
+      TARGET: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-unknown-linux-musl
+
+      - name: cargo build --release
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: cargo test --release
+        run: cargo test --release --locked --target "$TARGET"
+
+      - name: Binary is a static arm64 executable
+        run: |
+          set -euo pipefail
+          bin="target/$TARGET/release/objectify"
+          file "$bin"
+          file "$bin" | grep -q 'ARM aarch64'
+          if readelf -l "$bin" | grep -q 'INTERP'; then
+            echo "::error::$bin asks for a dynamic loader, so it is not static"
+            exit 1
+          fi
+
+      - name: Binary runs on Alpine
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/target/$TARGET/release:/dist:ro" -w /work alpine:3 sh -euc '
+            export PATH="/dist:$PATH"
+            objectify --version
+            objectify init
+            id=$(objectify create "alpine smoke test")
+            objectify use "$id" set "{\"n\":1}"
+            objectify use "$id" get | tee out.json
+            grep -q n out.json
+          '
