@@ -4,7 +4,7 @@
 /**
  * Platform-detection shim for the `objectify` CLI.
  *
- * The real compiled binary lives in one of six tiny per-platform npm
+ * The real compiled binary lives in one of seven tiny per-platform npm
  * packages (each published from CI, one per Rust build target) and is
  * installed via `optionalDependencies` — npm only installs the ones whose
  * `os`/`cpu` fields match the current machine, so exactly one (usually)
@@ -36,6 +36,7 @@ const PACKAGES = {
   'linux arm64': '@johnhenry/objectify-cli-linux-arm64',
   'linux x64': '@johnhenry/objectify-cli-linux-x64',
   'linux x64 musl': '@johnhenry/objectify-cli-linux-x64-musl',
+  'linux arm64 musl': '@johnhenry/objectify-cli-linux-arm64-musl',
   'win32 x64': '@johnhenry/objectify-cli-win32-x64',
 };
 
@@ -130,7 +131,7 @@ function resolveBinaryPath() {
 // release.yml) pins the expected sha256 of each platform's binary at the
 // version this package was published with. Verifying it here means a
 // compromised npm token, CI runner, or registry mirror can't silently swap
-// in a different binary for one of the six platform packages without also
+// in a different binary for one of the seven platform packages without also
 // tripping this check (short of also compromising the main package's
 // checksums.json in the same way, which `npm publish --provenance` in the
 // release workflow independently guards against).

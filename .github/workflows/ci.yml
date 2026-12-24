@@ -91,3 +91,21 @@ jobs:
             objectify use "$id" get | tee out.json
             grep -q n out.json
           '
+
+      # What `npm install @johnhenry/objectify-cli` gives an Alpine arm64 user:
+      # the launcher and platform package are packed (not published), then
+      # installed and run with musl Node.
+      - name: npm packages install and run on Alpine
+        run: |
+          set -euo pipefail
+          pkgs="$RUNNER_TEMP/pkgs"
+          mkdir -p "$pkgs" npm/linux-arm64-musl/bin
+          cp "target/$TARGET/release/objectify" npm/linux-arm64-musl/bin/objectify
+          sum=$(sha256sum npm/linux-arm64-musl/bin/objectify | awk '{print $1}')
+          echo "{\"linux-arm64-musl\": \"$sum\"}" > npm/objectify-cli/checksums.json
+          npm pack ./npm/linux-arm64-musl ./npm/objectify-cli --pack-destination "$pkgs"
+          docker run --rm -v "$pkgs:/pkgs:ro" -w /work node:26-alpine sh -euc '
+            npm init -y >/dev/null
+            npm install --omit=optional /pkgs/*.tgz
+            npx --no-install objectify --version
+          '

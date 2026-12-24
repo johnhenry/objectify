@@ -1,0 +1,19 @@
+{
+  "name": "@johnhenry/objectify-cli-linux-arm64-musl",
+  "version": "0.0.3",
+  "description": "objectify CLI binary for Linux (arm64, musl / Alpine)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/johnhenry/objectify.git",
+    "directory": "npm/linux-arm64-musl"
+  },
+  "homepage": "https://opensource.johnhenry.me/objectify/",
+  "license": "MIT",
+  "os": ["linux"],
+  "cpu": ["arm64"],
+  "libc": ["musl"],
+  "files": ["bin"],
+  "publishConfig": {
+    "access": "public"
+  }
+}

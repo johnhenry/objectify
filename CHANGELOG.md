@@ -38,12 +38,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). Version
 
 ### Added
 
+- **Alpine on arm64 for the npm CLI (issue #22).** New
+  `@johnhenry/objectify-cli-linux-arm64-musl` platform package, built for
+  `aarch64-unknown-linux-musl`. The shim picks it automatically. CLI/platform
+  packages are bumped to `0.0.3`.
 - **musl (Alpine) support for the npm CLI (issue #9).** New
   `@johnhenry/objectify-cli-linux-x64-musl` platform package, built for
   `x86_64-unknown-linux-musl`; the `@johnhenry/objectify-cli` shim detects musl
   at runtime (`process.report`, falling back to `ldd --version`) and resolves it.
   The glibc Linux packages now declare `"libc": ["glibc"]` so npm installs only
-  the matching one. `linux-arm64` musl is not built yet. CLI/platform packages
+  the matching one. CLI/platform packages
   bumped to `0.0.1` (the shim's `optionalDependencies` pin the new package).
 
 ---

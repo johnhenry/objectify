@@ -21,6 +21,7 @@ test('resolves the right package per platform', () => {
     ['linux', 'x64', false, `${P}linux-x64`],
     ['linux', 'x64', true, `${P}linux-x64-musl`],
     ['linux', 'arm64', false, `${P}linux-arm64`],
+    ['linux', 'arm64', true, `${P}linux-arm64-musl`],
     ['win32', 'x64', false, `${P}win32-x64`],
   ];
   for (const [platform, arch, musl, expected] of cases) {
@@ -29,7 +30,7 @@ test('resolves the right package per platform', () => {
 });
 
 test('unsupported combinations resolve to nothing', () => {
-  assert.equal(platformPackage('linux', 'arm64', true), undefined); // no arm64 musl build yet
+  assert.equal(platformPackage('linux', 'ia32', true), undefined);
   assert.equal(platformPackage('freebsd', 'x64', false), undefined);
 
 });
@@ -54,4 +55,5 @@ test('linux packages declare libc so npm installs only the matching one', () => 
   assert.deepEqual(libc('linux-x64'), ['glibc']);
   assert.deepEqual(libc('linux-arm64'), ['glibc']);
   assert.deepEqual(libc('linux-x64-musl'), ['musl']);
+  assert.deepEqual(libc('linux-arm64-musl'), ['musl']);
 });
