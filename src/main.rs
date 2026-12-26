@@ -946,19 +946,87 @@ fn expand_path_tokens(path: &str, ctx: &ObjectifyContext) -> String {
         .replace("$TMPDIR", &tmpdir.display().to_string())
 }
 
-fn build_deno_flags(ctx: &ObjectifyContext, perms: &Value) -> Vec<String> {
+/// Asks Deno what `--allow-read=a,,b` allows. Exit code 0: the path `a,b`, and
+/// neither `a` nor the current folder.
+const COMMA_PROBE: [&str; 4] = [
+    "run",
+    "--no-config",
+    "--allow-read=a,,b",
+    "data:text/javascript,const q=(path)=>Deno.permissions.querySync({name:'read',path}).state==='granted';\
+     Deno.exit(q('a,b')&&!q('a')&&!q('.')?0:1)",
+];
+
+/// Whether this Deno reads `,,` in a permission flag as a comma. 2.9.6 to 2.9.10
+/// refuse it (denoland/deno#37114). 1.x reads an empty path between the two
+/// commas, which allows the current folder.
+fn escapes_commas(deno: &Path) -> bool {
+    use std::process::Stdio;
+    std::process::Command::new(deno)
+        .args(COMMA_PROBE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// [`escapes_commas`], asked once, with a warning for each path that is left out.
+fn comma_check(deno: &Path) -> impl Fn(&str) -> bool + '_ {
+    let supported = std::cell::OnceCell::new();
+    let left_out = std::cell::RefCell::new(Vec::<String>::new());
+    move |path| {
+        let supported = *supported.get_or_init(|| escapes_commas(deno));
+        if !supported && !left_out.borrow().iter().any(|p| p == path) {
+            let version = std::process::Command::new(deno)
+                .arg("--version")
+                .output()
+                .ok()
+                .and_then(|o| Some(String::from_utf8_lossy(&o.stdout).split_whitespace().nth(1)?.to_string()))
+                .unwrap_or_else(|| "(unknown version)".to_string());
+            let warning = format!(
+                "Deno {} can't take a path with a comma in its permissions, so the class runs without access to {}",
+                version, path
+            );
+            eprintln!("{}", serde_json::json!({ "warning": warning }));
+            left_out.borrow_mut().push(path.to_string());
+        }
+        supported
+    }
+}
+
+/// `--allow-<name>=` for a list of paths, or nothing for an empty list. A comma
+/// separates two paths there, so one in a path is doubled. If Deno does not
+/// support that, the path is left out: split in two it would allow other paths.
+fn path_flag(name: &str, paths: &[String], can_escape: &dyn Fn(&str) -> bool) -> Option<String> {
+    let allowed: Vec<String> = paths
+        .iter()
+        .filter(|p| !p.contains(',') || can_escape(p))
+        // A leading comma would run into the separator before it.
+        .map(|p| if p.starts_with(',') { format!("./{}", p) } else { p.clone() })
+        .map(|p| p.replace(',', ",,"))
+        .collect();
+    if allowed.is_empty() {
+        return None;
+    }
+    Some(format!("--allow-{}={}", name, allowed.join(",")))
+}
+
+fn build_deno_flags(
+    ctx: &ObjectifyContext,
+    perms: &Value,
+    can_escape: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
     let deno_cache = dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("deno");
 
-    let mut flags = vec![
-        format!(
-            "--allow-read={},{}",
-            ctx.classes_dir.display(),
-            deno_cache.display()
-        ),
-        "--allow-env=OBJECTIFY_INPUT,OBJECTIFY_STATE,OBJECTIFY_METHOD".to_string(),
+    let read_base = vec![
+        ctx.classes_dir.display().to_string(),
+        deno_cache.display().to_string(),
     ];
+
+    let mut flags: Vec<String> = path_flag("read", &read_base, can_escape).into_iter().collect();
+    flags.push("--allow-env=OBJECTIFY_INPUT,OBJECTIFY_STATE,OBJECTIFY_METHOD".to_string());
 
     if perms.is_null() || !perms.is_object() {
         return flags;
@@ -994,13 +1062,8 @@ fn build_deno_flags(ctx: &ObjectifyContext, perms: &Value) -> Vec<String> {
         match read {
             Value::Bool(true) => flags.push("--allow-read".to_string()),
             Value::Array(_) => {
-                let paths = expand(read);
-                flags.push(format!(
-                    "--allow-read={},{},{}",
-                    ctx.classes_dir.display(),
-                    deno_cache.display(),
-                    paths.join(",")
-                ));
+                let paths = [read_base, expand(read)].concat();
+                flags.extend(path_flag("read", &paths, can_escape));
             }
             _ => {}
         }
@@ -1010,10 +1073,7 @@ fn build_deno_flags(ctx: &ObjectifyContext, perms: &Value) -> Vec<String> {
         match write {
             Value::Bool(true) => flags.push("--allow-write".to_string()),
             Value::Array(_) => {
-                let paths = expand(write);
-                if !paths.is_empty() {
-                    flags.push(format!("--allow-write={}", paths.join(",")));
-                }
+                flags.extend(path_flag("write", &expand(write), can_escape));
             }
             _ => {}
         }
@@ -1118,7 +1178,7 @@ fn run_ts_method(
         .tempfile()?;
     write!(tmpfile, "{}", runner_script)?;
 
-    let flags = build_deno_flags(ctx, &perms);
+    let flags = build_deno_flags(ctx, &perms, &comma_check(&deno));
     let mut cmd = std::process::Command::new(&deno);
     cmd.arg("run");
     for flag in &flags { cmd.arg(flag); }
@@ -1233,7 +1293,8 @@ try {{
   }} else {{
     const {{ createGenerator }} = await import("npm:ts-json-schema-generator@2.4.0");
     const generator = createGenerator({{
-      path,
+      // A glob pattern: brackets make its special characters literal.
+      path: path.replace(/[*?[(]/g, "[$&]"),
       expose: "all",
       topRef: false,
       jsDoc: "extended",
@@ -1260,14 +1321,19 @@ try {{
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("deno");
 
+    let read = path_flag(
+        "read",
+        &[
+            class_file.parent().unwrap().display().to_string(),
+            tmpfile.path().parent().unwrap().display().to_string(),
+            deno_cache.display().to_string(),
+        ],
+        &comma_check(&deno),
+    );
+
     let out = std::process::Command::new(&deno)
         .arg("run")
-        .arg(format!(
-            "--allow-read={},{},{}",
-            class_file.parent().unwrap().display(),
-            tmpfile.path().parent().unwrap().display(),
-            deno_cache.display()
-        ))
+        .args(read)
         .arg("--allow-env")
         .arg("--allow-net")
         .arg(tmpfile.path())
@@ -1994,7 +2060,7 @@ fn extract_methods(ctx: &ObjectifyContext, class_name: &str) -> Result<Vec<Metho
                 .tempfile()?;
             write!(tmpfile, "{}", script)?;
 
-            let flags = build_deno_flags(ctx, &Value::Null);
+            let flags = build_deno_flags(ctx, &Value::Null, &comma_check(&deno));
             let mut cmd = std::process::Command::new(&deno);
             cmd.arg("run");
             for flag in &flags {
@@ -2275,6 +2341,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_with_a_comma_stays_one_path() {
+        let paths = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let list = paths(&["/a,b/classes", "/cache", ",c", "/d,"]);
+        assert_eq!(path_flag("read", &list, &|_| true).unwrap(), "--allow-read=/a,,b/classes,/cache,./,,c,/d,,");
+        // Without support the paths with a comma are left out; an empty list must not allow everything.
+        assert_eq!(path_flag("read", &list, &|_| false).unwrap(), "--allow-read=/cache");
+        assert_eq!(path_flag("read", &paths(&["/a,b"]), &|_| false), None);
+        assert_eq!(path_flag("read", &paths(&["/a", "/b"]), &|_| panic!("asked")).unwrap(), "--allow-read=/a,/b");
+    }
     use rusqlite::Connection;
     use serde_json::json;
     use tempfile::TempDir;

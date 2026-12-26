@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { writeFileSync, unlinkSync, readFileSync, existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -249,9 +249,60 @@ function denoCacheDir(): string {
   return join(xdg && isAbsolute(xdg) ? xdg : join(home, '.cache'), 'deno');
 }
 
-export function buildDenoFlags(classesDir: string, className: string): string[] {
-  const readBase = `${classesDir},${denoCacheDir()}`;
-  let read = `--allow-read=${readBase}`;
+/** Asks Deno what `--allow-read=a,,b` allows. Exit code 0: the path `a,b`, and neither `a` nor the current folder. */
+export const COMMA_PROBE = [
+  'run',
+  '--no-config',
+  '--allow-read=a,,b',
+  "data:text/javascript,const q=(path)=>Deno.permissions.querySync({name:'read',path}).state==='granted';" +
+    "Deno.exit(q('a,b')&&!q('a')&&!q('.')?0:1)",
+];
+
+const commaSupport = new Map<string, boolean>();
+const leftOut = new Set<string>();
+
+/**
+ * Whether this Deno reads `,,` in a permission flag as a comma. 2.9.6 to 2.9.10
+ * refuse it (denoland/deno#37114). 1.x reads an empty path between the two
+ * commas, which allows the current folder. Without support, a warning names `path`.
+ */
+export function escapesCommas(deno: string, path: string): boolean {
+  let supported = commaSupport.get(deno);
+  if (supported === undefined) {
+    supported = spawnSync(deno, COMMA_PROBE, { stdio: 'ignore' }).status === 0;
+    commaSupport.set(deno, supported);
+  }
+  const key = `${deno}\0${path}`;
+  if (!supported && !leftOut.has(key)) {
+    leftOut.add(key);
+    const version = spawnSync(deno, ['--version'], { encoding: 'utf-8' }).stdout?.match(/^deno (\S+)/)?.[1];
+    console.warn(
+      `objectify: Deno ${version ?? '(unknown version)'} can't take a path with a comma in its permissions, ` +
+        `so the class runs without access to ${path}`,
+    );
+  }
+  return supported;
+}
+
+/**
+ * `--allow-<name>=` for a list of paths, or nothing for an empty list. A comma
+ * separates two paths there, so one in a path is doubled. If Deno does not
+ * support that, the path is left out: split in two it would allow other paths.
+ */
+function pathFlag(name: string, paths: string[], canEscape: (path: string) => boolean): string[] {
+  const allowed = paths.filter((path) => !path.includes(',') || canEscape(path));
+  if (allowed.length === 0) return [];
+  // A leading comma would run into the separator before it.
+  return [`--allow-${name}=${allowed.map((path) => path.replace(/^,/, './,').replaceAll(',', ',,')).join(',')}`];
+}
+
+export function buildDenoFlags(
+  classesDir: string,
+  className: string,
+  canEscape: (path: string) => boolean = () => true,
+): string[] {
+  const readBase = [classesDir, denoCacheDir()];
+  let read = pathFlag('read', readBase, canEscape);
   let env = `--allow-env=${BASE_ENV}`;
   const extra: string[] = [];
 
@@ -281,15 +332,16 @@ export function buildDenoFlags(classesDir: string, className: string): string[] 
   };
 
   grant('net', strings(perms.net));
-  if (perms.read === true) read = '--allow-read';
-  else if (Array.isArray(perms.read)) read = `--allow-read=${readBase},${expand(perms.read).join(',')}`;
-  grant('write', expand(perms.write));
+  if (perms.read === true) read = ['--allow-read'];
+  else if (Array.isArray(perms.read)) read = pathFlag('read', [...readBase, ...expand(perms.read)], canEscape);
+  if (perms.write === true) extra.push('--allow-write');
+  else extra.push(...pathFlag('write', expand(perms.write), canEscape));
   if (perms.env === true) env = '--allow-env';
   else if (Array.isArray(perms.env)) env = `--allow-env=${[BASE_ENV, ...strings(perms.env)].join(',')}`;
   grant('run', strings(perms.run));
   if (strings(perms.sys).length > 0) extra.push(`--allow-sys=${strings(perms.sys).join(',')}`);
 
-  return [read, env, ...extra];
+  return [...read, env, ...extra];
 }
 
 function tsSchemaExtractor(classPath: string): string {
@@ -306,7 +358,8 @@ try {
   } else {
     const { createGenerator } = await import("npm:ts-json-schema-generator@2.4.0");
     const generator = createGenerator({
-      path,
+      // A glob pattern: brackets make its special characters literal.
+      path: path.replace(/[*?[(]/g, "[$&]"),
       expose: "all",
       topRef: false,
       jsDoc: "extended",
@@ -404,7 +457,7 @@ export function extractSchema(
   const args = isTs
     ? [
         'run',
-        `--allow-read=${dirname(classFile.path)},${tmpdir()},${denoCacheDir()}`,
+        ...pathFlag('read', [dirname(classFile.path), tmpdir(), denoCacheDir()], (path) => escapesCommas(runtime, path)),
         '--allow-env',
         '--allow-net',
         tmpPath,
@@ -471,7 +524,7 @@ export function runClassMethod(opts: {
     writeFileSync(tmpPath, script);
 
     try {
-      const flags = buildDenoFlags(classesDir, className);
+      const flags = buildDenoFlags(classesDir, className, (path) => escapesCommas(deno, path));
       result = execFileSync(deno, ['run', ...flags, importMapFlag(), tmpPath], {
         encoding: 'utf-8',
         env,
