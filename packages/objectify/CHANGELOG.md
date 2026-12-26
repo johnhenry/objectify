@@ -1,5 +1,12 @@
 # @johnhenry/objectify
 
+## 0.1.2
+
+### Patch Changes
+
+- b2424a8: Classes run when the path of the store has a `'`, `"`, `\`, `%` or `#` in it, which includes every Windows path. The path went into the generated script as it was, so the call failed and no schema was stored. Deno and Python are also found on a Windows machine without `which`.
+- 1ffeb71: A database file that `new Objectify()` refuses, because its tables or schema version don't match, is closed again. On Windows it could not be deleted or moved until the process ended.
+
 ## 0.1.1
 
 ### Patch Changes
