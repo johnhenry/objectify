@@ -35,6 +35,17 @@ fn store() -> TempDir {
     dir
 }
 
+/// A store below a directory whose name has the characters that end or escape a string,
+/// or mean something in a URL. Windows paths add backslashes, but can't have a `"` or `?`.
+fn odd_store() -> (TempDir, std::path::PathBuf) {
+    let root = TempDir::new().unwrap();
+    let name = if cfg!(windows) { "it's %41 #1 é" } else { "it's \"a\" %41 #1 ?x é" };
+    let dir = root.path().join(name);
+    std::fs::create_dir(&dir).unwrap();
+    ok(&dir, &["init"]);
+    (root, dir)
+}
+
 fn class(dir: &Path, file: &str, source: &str) {
     std::fs::write(dir.join(".objectify/classes").join(file), source).unwrap();
 }
@@ -136,6 +147,26 @@ mod python {
     }
 
     #[test]
+    fn a_class_runs_when_the_path_has_special_characters() {
+        if !has("python3") {
+            return;
+        }
+        let (_root, dir) = odd_store();
+        class(
+            &dir,
+            "Typed.py",
+            "from objectify import DoBase\n\
+             class State:\n    @classmethod\n    def model_json_schema(cls, **_):\n        \
+             return {'type': 'object', 'properties': {'n': {'type': 'integer'}}}\n\
+             class Typed(DoBase[State]):\n    async def two(self):\n        return 2\n",
+        );
+        let id = create(&dir, &["--class=Typed", FLAG]);
+        assert_eq!(ok(&dir, &["use", &id, FLAG, "two"]), json!(2));
+        assert!(err(&dir, &["use", &id, "set", r#"{"n":"no"}"#]).contains("schema validation"));
+        assert_eq!(ok(&dir, &["classes", "Typed"])["methods"][0]["name"], json!("two"));
+    }
+
+    #[test]
     fn dataclass_with_postponed_annotations_runs() {
         if !has("python3") {
             return;
@@ -178,6 +209,20 @@ mod typescript {
         assert_eq!(ok(dir.path(), &["classes", "Num"])["methods"][0]["name"], json!("put"));
         assert!(err(dir.path(), &["use", &id, "put", "-p:n", "no"]).contains("schema validation"));
         assert!(err(dir.path(), &["use", &id, "set", r#"{"n":"no"}"#]).contains("schema validation"));
+    }
+
+    #[test]
+    fn a_class_runs_when_the_path_has_special_characters() {
+        if !has("deno") {
+            return;
+        }
+        let (_root, dir) = odd_store();
+        class(&dir, "Num.ts", CLASS);
+        let id = create(&dir, &["--class=Num"]);
+        ok(&dir, &["use", &id, "put", "-p:n", "1"]);
+        assert_eq!(ok(&dir, &["use", &id, "get"]), json!({ "n": 1 }));
+        assert!(err(&dir, &["use", &id, "set", r#"{"n":"no"}"#]).contains("schema validation"));
+        assert_eq!(ok(&dir, &["classes", "Num"])["methods"][0]["name"], json!("put"));
     }
 
     #[test]

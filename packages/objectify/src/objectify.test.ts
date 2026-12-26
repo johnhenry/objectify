@@ -456,3 +456,41 @@ test('a TypeScript class runs from a store with a relative dir', { skip: !instal
     }
   });
 });
+
+/** The characters that end or escape a string, or mean something in a URL. Windows paths add backslashes, but can't have a `"` or `?`. */
+const ODD_NAME = process.platform === 'win32' ? "it's %41 #1 é" : 'it\'s "a" %41 #1 ?x é';
+
+function withOddStore(fn: (store: Objectify, dir: string) => void): void {
+  const root = mkdtempSync(join(tmpdir(), 'objectify-test-'));
+  const dir = join(root, ODD_NAME);
+  mkdirSync(dir);
+  const store = new Objectify({ dir, allowUnsandboxedPython: true });
+  try {
+    fn(store, dir);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('a TypeScript class runs and gets a schema when the path has quotes and other special characters', { skip: !installed('deno') }, () => {
+  withOddStore((store, dir) => {
+    writeClass(
+      dir,
+      'Odd.ts',
+      "import { DoBase } from 'objectify';\nexport interface S { n: number }\nexport default class Odd extends DoBase<S> { two() { return 2; } }\n",
+    );
+    const ref = store.use(store.create({ class: 'Odd' }));
+    assert.equal(ref.call('two'), 2);
+    assert.throws(() => ref.set({ n: 'no' }), /schema validation failed/);
+  });
+});
+
+test('a Python class runs and gets a schema when the path has quotes and other special characters', { skip: noPython }, () => {
+  withOddStore((store, dir) => {
+    writeClass(dir, 'Typed.py', PY_CLASS);
+    const ref = store.use(store.create({ class: 'Typed' }));
+    assert.equal(ref.call('put'), 1);
+    assert.throws(() => ref.set({ n: 'no' }), /schema validation failed/);
+  });
+});

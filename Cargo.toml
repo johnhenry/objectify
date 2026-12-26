@@ -21,6 +21,7 @@ anyhow          = "1"
 which           = "6"
 tempfile        = "3"
 dirs            = "5"
+url             = "2"
 
 [profile.release]
 strip = true

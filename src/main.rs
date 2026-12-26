@@ -773,10 +773,23 @@ fn import_map_flag() -> String {
     format!("--import-map={}", data_url("application/json", &map.to_string()))
 }
 
+/// A path as a string literal for a generated script. A JSON string is one in TypeScript and Python.
+fn path_literal(path: &Path) -> String {
+    Value::from(path.display().to_string()).to_string()
+}
+
+/// The same for an `import`, which takes a URL: a path may hold `%`, `#` or a drive letter.
+fn import_literal(path: &Path) -> String {
+    match url::Url::from_file_path(path) {
+        Ok(url) => Value::from(url.as_str()).to_string(),
+        Err(()) => path_literal(path), // not an absolute path
+    }
+}
+
 fn generate_runner_script(class_file: &Path) -> String {
-    let class_path = class_file.display();
+    let class_url = import_literal(class_file);
     format!(
-        r#"import UserClass from '{class_path}';
+        r#"import UserClass from {class_url};
 
 const input = JSON.parse(Deno.env.get('OBJECTIFY_INPUT') || 'null');
 const currentState = JSON.parse(Deno.env.get('OBJECTIFY_STATE') || '{{}}');
@@ -807,7 +820,7 @@ console.log(JSON.stringify(output));
 }
 
 fn generate_python_runner(class_file: &Path, class_name: &str) -> String {
-    let class_path = class_file.display();
+    let class_path = path_literal(class_file);
     // Use {{}} to escape braces in the format string for the Python dict literals
     format!(
         r#"import sys, asyncio, json, os, importlib.util, inspect, types, copy
@@ -840,7 +853,7 @@ _objectify_mod.DoBase = _DoBase
 sys.modules['objectify'] = _objectify_mod
 
 # ── Load the user's class file ──
-_spec = importlib.util.spec_from_file_location("_user_class", "{class_path}")
+_spec = importlib.util.spec_from_file_location("_user_class", {class_path})
 _module = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = _module   # dataclasses and Pydantic look the module up here
 _spec.loader.exec_module(_module)
@@ -1207,7 +1220,7 @@ fn extract_ts_schema(class_file: &Path, class_name: &str) -> Result<Option<Strin
     // Only the `T` in `extends DoBase<T>` is turned into a schema, and it has to
     // be a named type. The generator version is pinned.
     let extractor = format!(
-        r#"const path = "{}";
+        r#"const path = {};
 try {{
   const source = (await Deno.readTextFile(path)).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
   const base = source.match(/\bextends\s+DoBase\s*<\s*/);
@@ -1233,7 +1246,7 @@ try {{
   Deno.exit(1);
 }}
 "#,
-        class_file.display()
+        path_literal(class_file)
     );
 
     use std::io::Write as IoWrite;
@@ -1287,7 +1300,7 @@ _mod = types.ModuleType('objectify')
 _mod.DoBase = _DoBase
 sys.modules['objectify'] = _mod
 
-_spec = importlib.util.spec_from_file_location("_uc", "{class_path}")
+_spec = importlib.util.spec_from_file_location("_uc", {class_path})
 _module = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = _module
 _spec.loader.exec_module(_module)
@@ -1330,7 +1343,7 @@ except Exception:
 
 print("null")
 "#,
-        class_path = class_file.display(),
+        class_path = path_literal(class_file),
         class_name = class_name,
     );
 
@@ -1853,9 +1866,9 @@ struct MethodInfo {
 }
 
 fn generate_ts_introspector(class_file: &Path) -> String {
-    let class_path = class_file.display();
+    let class_url = import_literal(class_file);
     format!(
-        r#"import UserClass from '{class_path}';
+        r#"import UserClass from {class_url};
 
 const instance = new UserClass();
 (instance as any).get = async () => ({{}});
@@ -1907,7 +1920,7 @@ console.log(JSON.stringify(methods));
 }
 
 fn generate_py_introspector(class_file: &Path, class_name: &str) -> String {
-    let class_path = class_file.display();
+    let class_path = path_literal(class_file);
     format!(
         r#"import sys, json, types, importlib.util, inspect
 
@@ -1920,7 +1933,7 @@ _mod = types.ModuleType('objectify')
 _mod.DoBase = _DoBase
 sys.modules['objectify'] = _mod
 
-_spec = importlib.util.spec_from_file_location("_uc", "{class_path}")
+_spec = importlib.util.spec_from_file_location("_uc", {class_path})
 _module = importlib.util.module_from_spec(_spec)
 _module.__package__ = ""
 sys.modules[_spec.name] = _module

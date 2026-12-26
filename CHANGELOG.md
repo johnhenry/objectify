@@ -27,6 +27,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). Version
   Classes that declare `env` now receive all the permissions they list.
 - `import { DoBase } from 'objectify'` resolves in TypeScript classes, and `init` no
   longer maps `objectify` to an unrelated npm package.
+- Classes run when the path of the store has a `'`, `"`, `\`, `%` or `#` in it. The path
+  went into the generated script as it was (CLI and adapter).
 - Python classes using dataclasses or Pydantic with postponed annotations load.
 - Concurrent writes to one object no longer fail with a `UNIQUE constraint` error.
 - `get --at 2` returns version 2 rather than the latest state.

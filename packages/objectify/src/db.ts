@@ -100,12 +100,17 @@ function checkSchemaCompatibility(db: Database.Database, dbPath: string): void {
 
 export function openDb(dbPath: string): Database.Database {
   const db = new Database(dbPath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-  checkSchemaCompatibility(db, dbPath);
-  db.exec(SCHEMA_SQL);
-  db.pragma(`user_version = ${SCHEMA_VERSION}`);
-  return db;
+  try {
+    db.pragma('journal_mode = WAL');
+    db.pragma('foreign_keys = ON');
+    checkSchemaCompatibility(db, dbPath);
+    db.exec(SCHEMA_SQL);
+    db.pragma(`user_version = ${SCHEMA_VERSION}`);
+    return db;
+  } catch (error) {
+    db.close(); // Windows can't delete or move a file that is still open
+    throw error;
+  }
 }
 
 export function resolveId(db: Database.Database, prefix: string): string {
