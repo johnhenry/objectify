@@ -3,6 +3,7 @@ import { writeFileSync, unlinkSync, readFileSync, existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import type { ClassResult } from './types.js';
 
 type ClassLang = 'ts' | 'py';
@@ -52,8 +53,11 @@ function tempFile(prefix: string, suffix: string): string {
   return join(tmpdir(), name);
 }
 
+// Paths go into the generated scripts as JSON strings, which are valid literals in
+// TypeScript and Python. An import needs a URL: a path may hold "%", "#" or a drive letter.
+
 function generateTsRunner(classPath: string): string {
-  return `import UserClass from '${classPath}';
+  return `import UserClass from ${JSON.stringify(pathToFileURL(classPath).href)};
 
 const input = JSON.parse(Deno.env.get('OBJECTIFY_INPUT') || 'null');
 const currentState = JSON.parse(Deno.env.get('OBJECTIFY_STATE') || '{}');
@@ -111,7 +115,7 @@ _objectify_mod.DoBase = _DoBase
 sys.modules['objectify'] = _objectify_mod
 
 # Load user class
-_spec = importlib.util.spec_from_file_location("_uc", "${classPath}")
+_spec = importlib.util.spec_from_file_location("_uc", ${JSON.stringify(classPath)})
 _module = importlib.util.module_from_spec(_spec)
 _module.__package__ = ""
 sys.modules[_spec.name] = _module
@@ -193,27 +197,27 @@ print(json.dumps({
 `;
 }
 
-function findDeno(): string {
+/** The path of a program on PATH, or null. Windows has `where`, which lists every match. */
+function findOnPath(name: string): string | null {
+  const finder = process.platform === 'win32' ? 'where' : 'which';
   try {
-    const result = execFileSync('which', ['deno'], { encoding: 'utf-8' });
-    return result.trim();
+    const found = execFileSync(finder, [name], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return found.split('\n')[0].trim() || null;
   } catch {
-    throw new Error(
-      'class execution requires Deno. Install from https://deno.land',
-    );
+    return null;
   }
 }
 
+function findDeno(): string {
+  const deno = findOnPath('deno');
+  if (!deno) throw new Error('class execution requires Deno. Install from https://deno.land');
+  return deno;
+}
+
 function findPython(): string {
-  for (const name of ['python3', 'python']) {
-    try {
-      const result = execFileSync('which', [name], { encoding: 'utf-8' });
-      return result.trim();
-    } catch {
-      continue;
-    }
-  }
-  throw new Error('class execution requires Python 3');
+  const python = findOnPath('python3') ?? findOnPath('python');
+  if (!python) throw new Error('class execution requires Python 3');
+  return python;
 }
 
 // Flag, permission and schema logic below mirrors src/main.rs; keep them in step.
@@ -289,7 +293,7 @@ export function buildDenoFlags(classesDir: string, className: string): string[] 
 }
 
 function tsSchemaExtractor(classPath: string): string {
-  return `const path = "${classPath}";
+  return `const path = ${JSON.stringify(classPath)};
 try {
   const source = (await Deno.readTextFile(path)).replace(/\\/\\*[\\s\\S]*?\\*\\/|\\/\\/.*$/gm, "");
   const base = source.match(/\\bextends\\s+DoBase\\s*<\\s*/);
@@ -330,7 +334,7 @@ _mod = types.ModuleType('objectify')
 _mod.DoBase = _DoBase
 sys.modules['objectify'] = _mod
 
-_spec = importlib.util.spec_from_file_location("_uc", "${classPath}")
+_spec = importlib.util.spec_from_file_location("_uc", ${JSON.stringify(classPath)})
 _module = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = _module
 _spec.loader.exec_module(_module)
