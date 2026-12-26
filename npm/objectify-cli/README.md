@@ -37,7 +37,7 @@ npx @johnhenry/objectify-cli --help
 
 This package is a thin ~100-line Node.js shim (`bin/objectify.js`). It ships
 no compiled code itself — it detects your OS/architecture at runtime and
-delegates to the real binary, which lives in one of six tiny per-platform
+delegates to the real binary, which lives in one of seven tiny per-platform
 packages:
 
 | Package | Platform |
@@ -47,6 +47,7 @@ packages:
 | `@johnhenry/objectify-cli-linux-x64` | Linux, x64 (glibc) |
 | `@johnhenry/objectify-cli-linux-arm64` | Linux, arm64 (glibc) |
 | `@johnhenry/objectify-cli-linux-x64-musl` | Linux, x64 (musl, e.g. Alpine) |
+| `@johnhenry/objectify-cli-linux-arm64-musl` | Linux, arm64 (musl, e.g. Alpine) |
 | `@johnhenry/objectify-cli-win32-x64` | Windows, x64 |
 
 `npm install` only downloads the one matching your machine — it's listed as
@@ -59,11 +60,10 @@ error messages if the right platform package didn't get installed.
 
 ## Platform support
 
-Linux `x64`/`arm64` builds target glibc. Linux `x64` also has a separate
-`musl` build for Alpine-based images; `bin/objectify.js` detects musl at
-runtime (via `process.report`, falling back to `ldd --version`) and picks it
-automatically. There is no `arm64` musl build yet; Alpine on arm64 is
-unsupported.
+Linux `x64` and `arm64` each have two builds: one for glibc and one for musl
+(Alpine-based images). `bin/objectify.js` detects musl at runtime (via
+`process.report`, falling back to `ldd --version`) and picks the right one
+automatically.
 
 ## Integrity
 

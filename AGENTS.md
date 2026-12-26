@@ -6,8 +6,8 @@ crate (`Cargo.toml` at root, all source in `src/main.rs` by design — see
 distributed to npm as prebuilt binaries. Alongside it, `packages/objectify`
 is a real npm workspace (`workspaces: ["packages/*"]` in root
 `package.json`) holding one publishable TypeScript adapter, tested with
-`node --test`. `npm/` holds six hand-maintained, publish-only
-`package.json` manifests (the `@johnhenry/objectify-cli` shim plus five
+`node --test`. `npm/` holds eight hand-maintained, publish-only
+`package.json` manifests (the `@johnhenry/objectify-cli` shim plus seven
 platform packages) that are **not** part of the npm workspace — they exist
 only to be populated with a built binary and published by `release.yml`,
 never built or tested via `npm run build`/`test`.
@@ -21,7 +21,7 @@ never built or tested via `npm run build`/`test`.
 | [`src/main.rs`](src) (root `Cargo.toml`) | Rust | The CLI itself: parsing, ID management, SQLite, schema validation, JSON diff, class-subprocess dispatch. One crate, one binary. |
 | [`packages/objectify`](packages/objectify) | TypeScript | `@johnhenry/objectify` — the TypeScript adapter (`DoBase<T>`, SQLite store). The one real npm workspace member. |
 | [`npm/objectify-cli`](npm/objectify-cli) | JS (hand-maintained) | `@johnhenry/objectify-cli` — the published shim: platform-detects at install time and `exec`s the matching platform package's binary. Not built from source in this repo; assembled at release time. |
-| [`npm/{darwin,linux,win32}-{arm64,x64}`](npm) | none (binary only) | Five `@johnhenry/objectify-cli-<platform>` packages, each carrying one prebuilt `objectify` binary plus a `checksums.json`. Populated and published only by `release.yml`. |
+| [`npm/<platform>`](npm) | none (binary only) | Seven `@johnhenry/objectify-cli-<platform>` packages, each carrying one prebuilt `objectify` binary plus a `checksums.json`. Populated and published only by `release.yml`. |
 
 There is no cross-language build dependency in the usual monorepo sense —
 `objectify` does not depend on the Rust binary at build time, and the
@@ -91,9 +91,9 @@ A genuinely fresh clone before a release:
   build` to touch them.
 - **`CONTRIBUTING.md`'s "Making a release" section** now points at "Releasing" in
   `README.md`/this file. The mechanism is a **version bump merged to main**
-  (`release.yml` runs on push to main, also `workflow_dispatch` for retries) building **five**
-  platforms including `win32-x64` — macOS is currently disabled in the
-  build/publish workflow (see `release.yml`'s own header comment).
+  (`release.yml` runs on push to main, also `workflow_dispatch` for retries) building **seven**
+  platforms: macOS, Linux glibc and Linux musl on x64 and arm64, and `win32-x64`
+  (see `release.yml`'s own header comment).
 - **The Rust crate's version (`Cargo.toml`, currently `0.1.0`) and the npm
   packages' version (currently `0.0.0`, restarted on npm-scope migration)
   are independent version lines.** Don't assume bumping one bumps the
@@ -127,7 +127,7 @@ The crate is not published to crates.io; its version is what
 `objectify --version` reports and what's embedded in release binaries.
 
 **npm packages:** bump `version` in `npm/objectify-cli/package.json` and all
-five `npm/<platform>/package.json` files to the same value, and update the
+seven `npm/<platform>/package.json` files to the same value, and update the
 `optionalDependencies` versions in `npm/objectify-cli/package.json` to match
 (pinned exact, not a caret range — see `npm/objectify-cli/README.md`). Commit
 that as its own PR and merge it to `main` -- that merge is the release (publish
