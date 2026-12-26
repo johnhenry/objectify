@@ -1,5 +1,11 @@
 # @johnhenry/objectify
 
+## 0.1.1
+
+### Patch Changes
+
+- 9bba988: Calls to TypeScript classes work when the store is opened with a relative `dir`, such as `new Objectify({ dir: '.objectify' })`.
+
 ## 0.1.0
 
 ### Minor Changes
