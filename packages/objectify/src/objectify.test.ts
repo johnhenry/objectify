@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { Objectify } from './objectify.js';
 import { openDb } from './db.js';
@@ -436,4 +436,23 @@ test('Deno flags follow the sidecar the same way the CLI does', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a TypeScript class runs from a store with a relative dir', { skip: !installed('deno') }, () => {
+  withStore((_store, dir) => {
+    writeClass(
+      dir,
+      'Rel.ts',
+      "import { DoBase } from 'objectify';\nexport interface S { n: number }\nexport default class Rel extends DoBase<S> { two() { return 2; } }\n",
+    );
+    const cwd = process.cwd();
+    process.chdir(dirname(dir));
+    const store = new Objectify({ dir: basename(dir) });
+    try {
+      assert.equal(store.use(store.create({ class: 'Rel' })).call('two'), 2);
+    } finally {
+      store.close();
+      process.chdir(cwd);
+    }
+  });
 });

@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import type Database from 'better-sqlite3';
 import { extractSchema, findClassFile } from './runner.js';
@@ -43,7 +43,8 @@ export class Objectify {
   private allowUnsandboxedPython: boolean;
 
   constructor(opts?: ObjectifyOptions) {
-    this.dir = opts?.dir ?? findDir();
+    // Absolute, because the class runner imports class files from a temporary directory.
+    this.dir = resolve(opts?.dir ?? findDir());
     this.classesDir = join(this.dir, 'classes');
     this.allowUnsandboxedPython = opts?.allowUnsandboxedPython ?? false;
     const dbPath = join(this.dir, 'objectify.db');
