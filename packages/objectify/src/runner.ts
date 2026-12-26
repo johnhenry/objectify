@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { writeFileSync, unlinkSync, readFileSync, existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -249,9 +249,40 @@ function denoCacheDir(): string {
   return join(xdg && isAbsolute(xdg) ? xdg : join(home, '.cache'), 'deno');
 }
 
-export function buildDenoFlags(classesDir: string, className: string): string[] {
-  const readBase = `${classesDir},${denoCacheDir()}`;
-  let read = `--allow-read=${readBase}`;
+const commaSupport = new Map<string, boolean>();
+
+/** Whether this Deno reads `,,` in a permission flag as a comma. 2.9.6 to 2.9.10 refuse it (denoland/deno#37114). */
+function escapesCommas(deno: string): boolean {
+  let supported = commaSupport.get(deno);
+  if (supported === undefined) {
+    const probe = ['run', '--no-config', '--allow-read=a,,b', 'data:text/javascript,'];
+    supported = spawnSync(deno, probe, { stdio: 'ignore' }).status === 0;
+    commaSupport.set(deno, supported);
+  }
+  return supported;
+}
+
+/**
+ * `--allow-<name>=` for a list of paths, or nothing for an empty list. A comma
+ * separates two paths there, so one in a path is doubled. If Deno does not
+ * support that, the path is left out: split in two it would allow other paths.
+ */
+function pathFlag(name: string, paths: string[], canEscape: () => boolean): string[] {
+  const allowed = paths.some((path) => path.includes(',')) && !canEscape()
+    ? paths.filter((path) => !path.includes(','))
+    : paths;
+  if (allowed.length === 0) return [];
+  // A leading comma would run into the separator before it.
+  return [`--allow-${name}=${allowed.map((path) => path.replace(/^,/, './,').replaceAll(',', ',,')).join(',')}`];
+}
+
+export function buildDenoFlags(
+  classesDir: string,
+  className: string,
+  canEscape: () => boolean = () => true,
+): string[] {
+  const readBase = [classesDir, denoCacheDir()];
+  let read = pathFlag('read', readBase, canEscape);
   let env = `--allow-env=${BASE_ENV}`;
   const extra: string[] = [];
 
@@ -281,15 +312,16 @@ export function buildDenoFlags(classesDir: string, className: string): string[] 
   };
 
   grant('net', strings(perms.net));
-  if (perms.read === true) read = '--allow-read';
-  else if (Array.isArray(perms.read)) read = `--allow-read=${readBase},${expand(perms.read).join(',')}`;
-  grant('write', expand(perms.write));
+  if (perms.read === true) read = ['--allow-read'];
+  else if (Array.isArray(perms.read)) read = pathFlag('read', [...readBase, ...expand(perms.read)], canEscape);
+  if (perms.write === true) extra.push('--allow-write');
+  else extra.push(...pathFlag('write', expand(perms.write), canEscape));
   if (perms.env === true) env = '--allow-env';
   else if (Array.isArray(perms.env)) env = `--allow-env=${[BASE_ENV, ...strings(perms.env)].join(',')}`;
   grant('run', strings(perms.run));
   if (strings(perms.sys).length > 0) extra.push(`--allow-sys=${strings(perms.sys).join(',')}`);
 
-  return [read, env, ...extra];
+  return [...read, env, ...extra];
 }
 
 function tsSchemaExtractor(classPath: string): string {
@@ -306,7 +338,8 @@ try {
   } else {
     const { createGenerator } = await import("npm:ts-json-schema-generator@2.4.0");
     const generator = createGenerator({
-      path,
+      // A glob pattern: brackets make its special characters literal.
+      path: path.replace(/[*?[(]/g, "[$&]"),
       expose: "all",
       topRef: false,
       jsDoc: "extended",
@@ -404,7 +437,7 @@ export function extractSchema(
   const args = isTs
     ? [
         'run',
-        `--allow-read=${dirname(classFile.path)},${tmpdir()},${denoCacheDir()}`,
+        ...pathFlag('read', [dirname(classFile.path), tmpdir(), denoCacheDir()], () => escapesCommas(runtime)),
         '--allow-env',
         '--allow-net',
         tmpPath,
@@ -471,7 +504,7 @@ export function runClassMethod(opts: {
     writeFileSync(tmpPath, script);
 
     try {
-      const flags = buildDenoFlags(classesDir, className);
+      const flags = buildDenoFlags(classesDir, className, () => escapesCommas(deno));
       result = execFileSync(deno, ['run', ...flags, importMapFlag(), tmpPath], {
         encoding: 'utf-8',
         env,

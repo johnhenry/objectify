@@ -438,6 +438,48 @@ test('Deno flags follow the sidecar the same way the CLI does', () => {
   }
 });
 
+test('a path with a comma stays one path in the Deno flags', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'objectify-test,a,'));
+  try {
+    writeClass(dir, 'P.json', JSON.stringify({ read: ['/x,y', ',z'], write: ['/w,1'] }));
+    writeClass(dir, 'Empty.json', JSON.stringify({ read: [] }));
+    const classes = join(dir, 'classes');
+    const flags = buildDenoFlags(classes, 'P');
+    assert.ok(flags[0].startsWith(`--allow-read=${classes.replaceAll(',', ',,')},`), flags[0]);
+    assert.ok(flags[0].endsWith(',/x,,y,./,,z'), flags[0]);
+    assert.ok(flags.includes('--allow-write=/w,,1'), flags.join(' '));
+    assert.ok(!buildDenoFlags(classes, 'Empty')[0].endsWith(','));
+    // A Deno without support: the paths with a comma are left out, and nothing is allowed instead.
+    const without = buildDenoFlags(classes, 'P', () => false).filter((f) => /read|write/.test(f));
+    assert.ok(without.every((f) => f.startsWith('--allow-read=') && !f.includes(',')), without.join(' '));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a TypeScript class in a store with a comma in its path reads its own files only', { skip: !installed('deno') }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'objectify-test-'));
+  const dir = join(root, 'a,b');
+  writeClass(dir, 'data.txt', 'data');
+  writeFileSync(join(root, 'a'), 'other');
+  writeClass(
+    dir,
+    'Comma.ts',
+    "const text = (p: string) => { try { return Deno.readTextFileSync(p); } catch (e) { return (e as Error).name; } };\n" +
+      "export default class Comma { check() { return [text(import.meta.dirname + '/data.txt'), text(import.meta.dirname + '/../../a')]; } }\n",
+  );
+  const store = new Objectify({ dir });
+  try {
+    // Deno 2.9.6 to 2.9.10 can't take such a path; then the class runs without access to it.
+    const probe = ['run', '--no-config', '--allow-read=a,,b', 'data:text/javascript,'];
+    const own = spawnSync('deno', probe).status === 0 ? 'data' : 'NotCapable';
+    assert.deepEqual(store.use(store.create({ class: 'Comma' })).call('check'), [own, 'NotCapable']);
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a TypeScript class runs from a store with a relative dir', { skip: !installed('deno') }, () => {
   withStore((_store, dir) => {
     writeClass(
@@ -458,7 +500,7 @@ test('a TypeScript class runs from a store with a relative dir', { skip: !instal
 });
 
 /** The characters that end or escape a string, or mean something in a URL. Windows paths add backslashes, but can't have a `"` or `?`. */
-const ODD_NAME = process.platform === 'win32' ? "it's %41 #1 é" : 'it\'s "a" %41 #1 ?x é';
+const ODD_NAME = process.platform === 'win32' ? "it's [1] {x} %41 #1 é" : 'it\'s [1] {x} *(a) "a" %41 #1 ?x é';
 
 function withOddStore(fn: (store: Objectify, dir: string) => void): void {
   const root = mkdtempSync(join(tmpdir(), 'objectify-test-'));

@@ -39,7 +39,7 @@ fn store() -> TempDir {
 /// or mean something in a URL. Windows paths add backslashes, but can't have a `"` or `?`.
 fn odd_store() -> (TempDir, std::path::PathBuf) {
     let root = TempDir::new().unwrap();
-    let name = if cfg!(windows) { "it's %41 #1 é" } else { "it's \"a\" %41 #1 ?x é" };
+    let name = if cfg!(windows) { "it's [1] {x} %41 #1 é" } else { "it's [1] {x} *(a) \"a\" %41 #1 ?x é" };
     let dir = root.path().join(name);
     std::fs::create_dir(&dir).unwrap();
     ok(&dir, &["init"]);
@@ -223,6 +223,37 @@ mod typescript {
         assert_eq!(ok(&dir, &["use", &id, "get"]), json!({ "n": 1 }));
         assert!(err(&dir, &["use", &id, "set", r#"{"n":"no"}"#]).contains("schema validation"));
         assert_eq!(ok(&dir, &["classes", "Num"])["methods"][0]["name"], json!("put"));
+    }
+
+    #[test]
+    fn a_path_with_a_comma_is_not_read_as_two() {
+        if !has("deno") {
+            return;
+        }
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("a,b");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(root.path().join("a"), "other").unwrap();
+        ok(&dir, &["init"]);
+        class(&dir, "data.txt", "data");
+        class(
+            &dir,
+            "Comma.ts",
+            "const text = (path: string) => { try { return Deno.readTextFileSync(path); } catch (e) { return (e as Error).name; } };\n\
+             export default class Comma {\n  check = async () => \n    \
+             [text(import.meta.dirname + '/data.txt'), text(import.meta.dirname + '/../../../a')];\n}\n",
+        );
+        let id = create(&dir, &["--class=Comma"]);
+        // Deno 2.9.6 to 2.9.10 can't take such a path; then the class runs without access to it.
+        let supported = Command::new("deno")
+            .args(["run", "--no-config", "--allow-read=a,,b", "data:text/javascript,"])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        let own = if supported { "data" } else { "NotCapable" };
+        assert_eq!(ok(&dir, &["use", &id, "check"]), json!([own, "NotCapable"]));
+        assert_eq!(ok(&dir, &["classes", "Comma"])["methods"][0]["name"], json!("check"));
     }
 
     #[test]
