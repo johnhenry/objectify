@@ -249,15 +249,37 @@ function denoCacheDir(): string {
   return join(xdg && isAbsolute(xdg) ? xdg : join(home, '.cache'), 'deno');
 }
 
-const commaSupport = new Map<string, boolean>();
+/** Asks Deno what `--allow-read=a,,b` allows. Exit code 0: the path `a,b`, and neither `a` nor the current folder. */
+export const COMMA_PROBE = [
+  'run',
+  '--no-config',
+  '--allow-read=a,,b',
+  "data:text/javascript,const q=(path)=>Deno.permissions.querySync({name:'read',path}).state==='granted';" +
+    "Deno.exit(q('a,b')&&!q('a')&&!q('.')?0:1)",
+];
 
-/** Whether this Deno reads `,,` in a permission flag as a comma. 2.9.6 to 2.9.10 refuse it (denoland/deno#37114). */
-function escapesCommas(deno: string): boolean {
+const commaSupport = new Map<string, boolean>();
+const leftOut = new Set<string>();
+
+/**
+ * Whether this Deno reads `,,` in a permission flag as a comma. 2.9.6 to 2.9.10
+ * refuse it (denoland/deno#37114). 1.x reads an empty path between the two
+ * commas, which allows the current folder. Without support, a warning names `path`.
+ */
+export function escapesCommas(deno: string, path: string): boolean {
   let supported = commaSupport.get(deno);
   if (supported === undefined) {
-    const probe = ['run', '--no-config', '--allow-read=a,,b', 'data:text/javascript,'];
-    supported = spawnSync(deno, probe, { stdio: 'ignore' }).status === 0;
+    supported = spawnSync(deno, COMMA_PROBE, { stdio: 'ignore' }).status === 0;
     commaSupport.set(deno, supported);
+  }
+  const key = `${deno}\0${path}`;
+  if (!supported && !leftOut.has(key)) {
+    leftOut.add(key);
+    const version = spawnSync(deno, ['--version'], { encoding: 'utf-8' }).stdout?.match(/^deno (\S+)/)?.[1];
+    console.warn(
+      `objectify: Deno ${version ?? '(unknown version)'} can't take a path with a comma in its permissions, ` +
+        `so the class runs without access to ${path}`,
+    );
   }
   return supported;
 }
@@ -267,10 +289,8 @@ function escapesCommas(deno: string): boolean {
  * separates two paths there, so one in a path is doubled. If Deno does not
  * support that, the path is left out: split in two it would allow other paths.
  */
-function pathFlag(name: string, paths: string[], canEscape: () => boolean): string[] {
-  const allowed = paths.some((path) => path.includes(',')) && !canEscape()
-    ? paths.filter((path) => !path.includes(','))
-    : paths;
+function pathFlag(name: string, paths: string[], canEscape: (path: string) => boolean): string[] {
+  const allowed = paths.filter((path) => !path.includes(',') || canEscape(path));
   if (allowed.length === 0) return [];
   // A leading comma would run into the separator before it.
   return [`--allow-${name}=${allowed.map((path) => path.replace(/^,/, './,').replaceAll(',', ',,')).join(',')}`];
@@ -279,7 +299,7 @@ function pathFlag(name: string, paths: string[], canEscape: () => boolean): stri
 export function buildDenoFlags(
   classesDir: string,
   className: string,
-  canEscape: () => boolean = () => true,
+  canEscape: (path: string) => boolean = () => true,
 ): string[] {
   const readBase = [classesDir, denoCacheDir()];
   let read = pathFlag('read', readBase, canEscape);
@@ -437,7 +457,7 @@ export function extractSchema(
   const args = isTs
     ? [
         'run',
-        ...pathFlag('read', [dirname(classFile.path), tmpdir(), denoCacheDir()], () => escapesCommas(runtime)),
+        ...pathFlag('read', [dirname(classFile.path), tmpdir(), denoCacheDir()], (path) => escapesCommas(runtime, path)),
         '--allow-env',
         '--allow-net',
         tmpPath,
@@ -504,7 +524,7 @@ export function runClassMethod(opts: {
     writeFileSync(tmpPath, script);
 
     try {
-      const flags = buildDenoFlags(classesDir, className, () => escapesCommas(deno));
+      const flags = buildDenoFlags(classesDir, className, (path) => escapesCommas(deno, path));
       result = execFileSync(deno, ['run', ...flags, importMapFlag(), tmpPath], {
         encoding: 'utf-8',
         env,

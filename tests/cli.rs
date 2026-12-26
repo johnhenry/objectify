@@ -239,21 +239,70 @@ mod typescript {
         class(
             &dir,
             "Comma.ts",
-            "const text = (path: string) => { try { return Deno.readTextFileSync(path); } catch (e) { return (e as Error).name; } };\n\
+            "const text = (path: string) => { try { return Deno.readTextFileSync(path); } catch { return 'no access'; } };\n\
              export default class Comma {\n  check = async () => \n    \
              [text(import.meta.dirname + '/data.txt'), text(import.meta.dirname + '/../../../a')];\n}\n",
         );
         let id = create(&dir, &["--class=Comma"]);
-        // Deno 2.9.6 to 2.9.10 can't take such a path; then the class runs without access to it.
+        // Deno 1.x and 2.9.6 to 2.9.10 can't take such a path; then the class runs without access to it.
         let supported = Command::new("deno")
-            .args(["run", "--no-config", "--allow-read=a,,b", "data:text/javascript,"])
+            .args([
+                "run",
+                "--no-config",
+                "--allow-read=a,,b",
+                "data:text/javascript,const q=(path)=>Deno.permissions.querySync({name:'read',path}).state==='granted';\
+                 Deno.exit(q('a,b')&&!q('a')&&!q('.')?0:1)",
+            ])
             .output()
             .unwrap()
             .status
             .success();
-        let own = if supported { "data" } else { "NotCapable" };
-        assert_eq!(ok(&dir, &["use", &id, "check"]), json!([own, "NotCapable"]));
+        let own = if supported { "data" } else { "no access" };
+        assert_eq!(ok(&dir, &["use", &id, "check"]), json!([own, "no access"]));
         assert_eq!(ok(&dir, &["classes", "Comma"])["methods"][0]["name"], json!("check"));
+    }
+
+    /// Deno 1.x starts with `--allow-read=a,,b`, but allows the current folder then.
+    #[cfg(unix)]
+    #[test]
+    fn a_deno_that_allows_other_paths_gets_no_path_with_a_comma() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("a,b");
+        std::fs::create_dir(&dir).unwrap();
+        ok(&dir, &["init"]);
+        class(&dir, "Comma.ts", "export default class Comma { check() { return 1; } }\n");
+        class(&dir, "Comma.json", r#"{ "write": ["/x,y", "/z"] }"#);
+
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let deno = bin.join("deno");
+        // Fails a probe that asks for permissions, and nothing else.
+        std::fs::write(
+            &deno,
+            "#!/bin/sh\n\
+             [ \"$1\" = --version ] && echo 'deno 1.46.3 (release)' && exit 0\n\
+             case \"$*\" in *querySync*) exit 1 ;; esac\n\
+             echo \"$*\" >> \"$(dirname \"$0\")/log\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&deno, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let objectify = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_objectify"))
+                .args(args)
+                .current_dir(&dir)
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+        let id: String = serde_json::from_slice(&objectify(&["create", "--class=Comma"]).stdout).unwrap();
+        let out = objectify(&["use", &id, "check"]);
+
+        let log = std::fs::read_to_string(bin.join("log")).unwrap();
+        assert!(log.contains("--allow-write=/z ") && !log.contains(",,"), "{}", log);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Deno 1.46.3") && stderr.contains("/x,y"), "{}", stderr);
     }
 
     #[test]

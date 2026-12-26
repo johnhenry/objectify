@@ -707,7 +707,7 @@ If you need real sandboxing for untrusted class code, prefer TypeScript classes 
 | `$OBJECTIFY_DIR` | Active `.objectify/` directory |
 | `$TMPDIR` | System temp directory |
 
-A comma in a path is part of the path. Deno 2.9.6 to 2.9.10 can't take such a path ([denoland/deno#37114](https://github.com/denoland/deno/issues/37114)); with these, objectify leaves it out of the permissions. A class in a store with a comma in its path then runs, but can't read files, and its schema may not be stored. The schema of a TypeScript class is also not stored when the path has a `\` in it on macOS or Linux, or braces with a comma in them, such as `{a,b}`.
+A comma in a path is part of the path: `"read": ["/a,/b"]` is one path. Deno 1.x and Deno 2.9.6 to 2.9.10 ([denoland/deno#37114](https://github.com/denoland/deno/issues/37114)) can't take such a path; with these, objectify leaves it out of the permissions and prints a warning. A class in a store with a comma in its path then runs, but can't read files, and its schema may not be stored. The schema of a TypeScript class is also not stored when the path has a `\` in it on macOS or Linux, or braces with a list or a range in them, such as `{a,b}` or `x{1..3}`.
 
 ---
 

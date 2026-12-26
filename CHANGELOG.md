@@ -30,8 +30,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/). Version
 - Classes run when the path of the store has a `'`, `"`, `\`, `%` or `#` in it. The path
   went into the generated script as it was (CLI and adapter).
 - A comma in the path of the store, or in a `read` or `write` path of `class.json`, is part
-  of the path instead of separating two paths (CLI and adapter). Deno 2.9.6 to 2.9.10 can't
-  take such a path; there it is left out of the permissions.
+  of the path instead of separating two paths (CLI and adapter): `"read": ["/a,/b"]` was two
+  paths and is now one. Deno 1.x and 2.9.6 to 2.9.10 can't take such a path; there it is left
+  out of the permissions, with a warning.
 - A TypeScript class gets its schema when the path has a `*`, `?` or `[` in it.
 - Python classes using dataclasses or Pydantic with postponed annotations load.
 - Concurrent writes to one object no longer fail with a `UNIQUE constraint` error.
